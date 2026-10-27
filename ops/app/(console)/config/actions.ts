@@ -391,12 +391,13 @@ export async function saveSubpool(form: FormData): Promise<Reply> {
   }
 }
 
-// subpool fetches its subscriptions one after another while it starts, so a URL that hangs keeps the
-// proxy down until subpool gives up on it (45 s): open it here first, with subpool's User-Agent.
+// subpool starts only once every subscription has loaded, so a URL that hangs keeps the proxy down
+// until subpool gives up on it (45 s): open it here first, with subpool's User-Agent (panels pick the
+// nodes by it).
 async function tryOpen(t: Translate, url: string) {
   try {
     const res = await fetch(url, {
-      headers: { "User-Agent": "ClashForWindows/0.20.39" },
+      headers: { "User-Agent": "ClashMetaForAndroid/2.11.5.Meta" },
       cache: "no-store",
       signal: AbortSignal.timeout(15_000),
     })
