@@ -710,7 +710,11 @@ export async function getProxyStats() {
           `统计接口返回 HTTP ${res.status}`
         ),
       }
-    return { stats: JSON.parse(maskIp(await res.text())) as ProxyStats }
+    const text = await res.text()
+    const stats = JSON.parse(maskIp(text)) as ProxyStats
+    // subscriptions show as they are (the user's call, 2026-10-28), like the links on Config
+    stats.subscribe = (JSON.parse(text) as ProxyStats).subscribe
+    return { stats }
   } catch (e) {
     return { error: failure(e) }
   }
@@ -818,8 +822,8 @@ export async function getSubpoolConf() {
   return { values, urls: all("u"), files: all("f") }
 }
 
-/** How subpool's /stats names a subscription URL: by its origin, masked like the rest of the stats. */
-export const statsName = (url: string) => maskIp(URL.parse(url)?.origin ?? "?")
+/** How subpool's /stats names a subscription URL: by its origin. */
+export const statsName = (url: string) => URL.parse(url)?.origin ?? "?"
 
 export async function getPgStatus() {
   try {

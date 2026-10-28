@@ -3,12 +3,7 @@ import type { Metadata } from "next"
 import Link from "next/link"
 import { Fragment } from "react"
 
-import {
-  AutoRefresh,
-  Meter,
-  ProbeBars,
-  ProxyNodes,
-} from "@/components/ops-client"
+import { AutoRefresh, Meter, ProbeBars } from "@/components/ops-client"
 import { Facts, PageHeader, PageTitle, Stat } from "@/components/ops"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -323,7 +318,7 @@ export default async function Status() {
 }
 
 /** subpool's /stats as the sections of its old dashboard: the pool in three numbers, each
- * subscription, the watchdog's probes and every node. */
+ * subscription and the watchdog's probes. */
 function Proxy({
   t,
   p,
@@ -591,10 +586,6 @@ function Proxy({
           </CardContent>
         </Card>
       )}
-
-      <Card className="gap-3 py-2">
-        <ProxyNodes nodes={p.nodes} />
-      </Card>
     </>
   )
 }
