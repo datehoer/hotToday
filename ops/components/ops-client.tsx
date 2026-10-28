@@ -105,7 +105,6 @@ import { Textarea } from "@/components/ui/textarea"
 import type {
   Probe,
   ProxyStats,
-  Quota,
   RepairLimit,
   Reply,
   SpiderConfig,
@@ -114,7 +113,7 @@ import type {
   SubpoolKey,
 } from "@/lib/ops"
 import { T, type Lang } from "@/lib/i18n"
-import { clock, cn, fmtBytesOf, quotaLevel } from "@/lib/utils"
+import { clock, cn } from "@/lib/utils"
 
 const LangContext = createContext<Lang>("en")
 
@@ -1648,53 +1647,8 @@ export type SubscriptionRow = {
     nodes: number
     available: number
     ms: number
-    quota?: Quota
     error?: string
   } | null // null: subpool hasn't loaded this line (the file changed since it started)
-}
-
-/** A subscription's traffic as a meter and its expiry, as its panel last reported them. */
-function QuotaLine({ quota, now }: { quota: Quota; now: number }) {
-  const t = useT()
-  const q = quotaLevel(quota, now)
-  const day = quota.expire ? t.day(quota.expire) : ""
-  return (
-    <>
-      {q.share != null && (
-        <span className="inline-flex items-center gap-2">
-          <i className="h-1.5 w-12 overflow-hidden rounded-full bg-muted">
-            <i
-              className={cn(
-                "block h-full rounded-full",
-                q.traffic === "bad"
-                  ? "bg-destructive"
-                  : q.traffic === "warn"
-                    ? "bg-amber-500"
-                    : "bg-primary"
-              )}
-              style={{ width: `${Math.min(100, q.share * 100)}%` }}
-            />
-          </i>
-          {t(
-            `${fmtBytesOf(q.used, quota.total)} used`,
-            `已用 ${fmtBytesOf(q.used, quota.total)}`
-          )}
-        </span>
-      )}
-      <span className={cn(q.expiry === "bad" && "text-destructive")}>
-        {q.days == null ? (
-          t("never expires", "不过期")
-        ) : q.days < 0 ? (
-          t(`✕ expired ${day}`, `✕ ${day}已过期`)
-        ) : (
-          <>
-            {q.expiry && <span className="text-amber-500">▲ </span>}
-            {t(`expires ${day} (${q.days} d)`, `${day}到期（${q.days} 天）`)}
-          </>
-        )}
-      </span>
-    </>
-  )
 }
 
 type SubscriptionEdit = {
@@ -1708,11 +1662,9 @@ type SubscriptionEdit = {
 export function Subscriptions({
   rows,
   checking,
-  now,
 }: {
   rows: SubscriptionRow[]
   checking: boolean // subpool just started: its first health checks are still running
-  now: number // when subpool answered, for the days to expiry
 }) {
   const t = useT()
   const action = useAction()
@@ -1794,22 +1746,14 @@ export function Subscriptions({
                     </span>
                   )}
                   {/* phones have no room for the status column: the badge goes under the link */}
-                  <span
-                    className={cn(
-                      "mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums",
-                      !s?.quota && "sm:hidden"
-                    )}
-                  >
-                    <span className="contents sm:hidden">
-                      {badge}
-                      {s &&
-                        !s.error &&
-                        t(
-                          `${s.available} / ${s.nodes} available`,
-                          `${s.available} / ${s.nodes} 可用`
-                        )}
-                    </span>
-                    {s?.quota && <QuotaLine quota={s.quota} now={now} />}
+                  <span className="mt-1 flex items-center gap-2 text-xs text-muted-foreground tabular-nums sm:hidden">
+                    {badge}
+                    {s &&
+                      !s.error &&
+                      t(
+                        `${s.available} / ${s.nodes} available`,
+                        `${s.available} / ${s.nodes} 可用`
+                      )}
                   </span>
                 </TableCell>
                 <TableCell className="hidden sm:table-cell">{badge}</TableCell>
@@ -1975,6 +1919,42 @@ export function Subscriptions({
   )
 }
 
+/** A thin bar for part of a whole; the fill turns amber at "warn" and red at "bad". */
+export function Meter({
+  value,
+  max,
+  level,
+  className,
+}: {
+  value: number
+  max: number
+  level?: "warn" | "bad" | null
+  className?: string
+}) {
+  return (
+    <i
+      className={cn(
+        "block h-1.5 overflow-hidden rounded-full bg-muted",
+        className
+      )}
+    >
+      <i
+        className={cn(
+          "block h-full rounded-full",
+          level === "bad"
+            ? "bg-destructive"
+            : level === "warn"
+              ? "bg-amber-500"
+              : "bg-primary"
+        )}
+        style={{
+          width: `${max > 0 ? Math.min(100, (value / max) * 100) : 0}%`,
+        }}
+      />
+    </i>
+  )
+}
+
 type ProxyNode = ProxyStats["nodes"][number]
 const NODE_STATES = {
   all: ["All", "全部"],
@@ -1994,25 +1974,25 @@ const NODE_COLUMNS: {
   className?: string
 }[] = [
   {
-    key: "addr",
-    label: ["Address", "地址"],
-    order: (a, b, d) => d * a.addr.localeCompare(b.addr),
+    // available first, then fastest
+    key: "state",
+    label: ["Status", "状态"],
+    order: (a, b, d) =>
+      d * (Number(b.enabled) - Number(a.enabled)) || byLatency(a, b, 1),
     className: "pl-4 sm:pl-6",
   },
   {
     key: "kind",
     label: ["Protocol", "协议"],
     order: (a, b, d) => d * a.kind.localeCompare(b.kind),
-    className: "hidden sm:table-cell",
+    className: "w-full",
   },
   {
-    // available first, then fastest
-    key: "state",
-    label: ["Status", "状态"],
-    order: (a, b, d) =>
-      d * (Number(b.enabled) - Number(a.enabled)) || byLatency(a, b, 1),
+    key: "latency",
+    label: ["Latency", "延迟"],
+    order: byLatency,
+    className: "pr-4 sm:pr-3",
   },
-  { key: "latency", label: ["Latency", "延迟"], order: byLatency },
   {
     key: "failures",
     label: ["Failures in a row", "连续失败"],
@@ -2039,13 +2019,12 @@ function sortNodes(entries: { key: string; n: ProxyNode }[], sort: NodeSort) {
     .map((e) => e.key)
 }
 
-/** subpool's nodes, filtered by state, protocol and address. Rows keep their place when the page
- * refreshes, so nothing moves while you read; a column header sorts them again. */
+/** subpool's nodes, filtered by state and protocol. Rows keep their place when the page refreshes,
+ * so nothing moves while you read; a column header sorts them again. */
 export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
   const t = useT()
   const [state, setState] = useState<NodeState>("all")
   const [kind, setKind] = useState("")
-  const [query, setQuery] = useState("")
   const [sort, setSort] = useState<NodeSort>({ by: "state", desc: false })
   const entries = keyNodes(nodes)
   const [order, setOrder] = useState(() => ({
@@ -2069,15 +2048,13 @@ export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
     })
   }
   const byKey = new Map(entries.map((e) => [e.key, e.n]))
-  const q = query.trim().toLowerCase()
   const shown = order.keys
     .map((k) => [k, byKey.get(k)] as const)
     .filter(
       (e): e is readonly [string, ProxyNode] =>
         !!e[1] &&
         (state === "all" || e[1].enabled === (state === "up")) &&
-        (!kind || e[1].kind === kind) &&
-        (!q || e[1].addr.toLowerCase().includes(q))
+        (!kind || e[1].kind === kind)
     )
   const kinds = new Map<string, { up: number; all: number }>()
   for (const n of nodes) {
@@ -2092,7 +2069,7 @@ export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-2 sm:px-6">
-        <span className="text-sm font-medium">{t("Nodes", "节点")}</span>
+        <span className="font-medium">{t("Nodes", "节点")}</span>
         <span className="inline-flex h-9 w-fit items-center rounded-3xl bg-muted p-1 text-sm">
           {(Object.keys(NODE_STATES) as NodeState[]).map((s) => (
             <button
@@ -2112,33 +2089,26 @@ export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
           ))}
         </span>
       </div>
-      <div className="flex flex-wrap items-center gap-2 px-4 sm:px-6">
+      <div className="flex flex-wrap gap-2 px-4 sm:px-6">
         {[...kinds]
           .toSorted((a, b) => b[1].all - a[1].all)
           .map(([k, c]) => (
             <Button
               key={k}
               variant={kind === k ? "secondary" : "outline"}
-              size="sm"
               aria-pressed={kind === k}
               onClick={() => setKind(kind === k ? "" : k)}
+              className="h-auto flex-col items-stretch gap-1.5 py-1.5"
             >
-              {k}
-              <span className="text-xs font-normal text-muted-foreground tabular-nums">
-                {c.up}/{c.all}
+              <span>
+                {k}{" "}
+                <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                  {c.up}/{c.all}
+                </span>
               </span>
+              <Meter value={c.up} max={c.all} className="h-0.5" />
             </Button>
           ))}
-        <Input
-          type="search"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder={t("Filter addresses", "筛选地址")}
-          aria-label={t("Filter addresses", "筛选地址")}
-          autoComplete="off"
-          spellCheck={false}
-          className="h-8 w-full sm:ml-auto sm:w-56"
-        />
       </div>
       {/* a fixed height, so filtering doesn't move the cards below; the header stays in view */}
       <div className="h-[480px] overflow-y-auto [&>[data-slot=table-container]]:overflow-x-visible">
@@ -2177,26 +2147,28 @@ export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
           <TableBody>
             {shown.map(([k, x]) => (
               <TableRow key={k}>
-                <TableCell className="w-full max-w-0 pl-4 sm:pl-6">
+                <TableCell className="pl-4 sm:pl-6">
                   <span
-                    className="block truncate font-mono text-xs"
-                    title={x.addr}
+                    className={cn(
+                      "inline-flex items-center gap-2",
+                      !x.enabled && "text-muted-foreground"
+                    )}
                   >
-                    {/* chains list every hop ("a:443,b:443"); the first is where traffic enters */}
-                    {x.addr.split(",")[0]}
+                    <i
+                      className={cn(
+                        "size-2 rounded-full border-2",
+                        x.enabled
+                          ? "border-emerald-500 bg-emerald-500"
+                          : "border-muted-foreground/60"
+                      )}
+                    />
+                    {t(...NODE_STATES[x.enabled ? "up" : "down"])}
                   </span>
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground sm:table-cell">
+                <TableCell className="text-muted-foreground">
                   {x.kind}
                 </TableCell>
-                <TableCell>
-                  {x.enabled ? (
-                    <Badge variant="outline">{t(...NODE_STATES.up)}</Badge>
-                  ) : (
-                    <Badge variant="secondary">{t(...NODE_STATES.down)}</Badge>
-                  )}
-                </TableCell>
-                <TableCell className="text-muted-foreground tabular-nums">
+                <TableCell className="pr-4 text-muted-foreground tabular-nums sm:pr-3">
                   {x.latency_ms ? `${x.latency_ms} ms` : "—"}
                 </TableCell>
                 <TableCell className="hidden pr-4 text-muted-foreground tabular-nums sm:table-cell sm:pr-6">

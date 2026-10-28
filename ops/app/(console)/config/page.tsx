@@ -450,11 +450,7 @@ async function Subpool({ t }: { t: Translate }) {
                 )}
           </CardDescription>
         </CardHeader>
-        <Subscriptions
-          rows={rows}
-          checking={!!p && p.pool.uptime_sec < 30}
-          now={p ? Date.parse(p.time) / 1000 : 0}
-        />
+        <Subscriptions rows={rows} checking={!!p && p.pool.uptime_sec < 30} />
       </Card>
     </>
   )

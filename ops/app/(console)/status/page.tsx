@@ -1,12 +1,32 @@
 import { RiErrorWarningLine } from "@remixicon/react"
 import type { Metadata } from "next"
 import Link from "next/link"
+import { Fragment } from "react"
 
-import { AutoRefresh, ProbeBars, ProxyNodes } from "@/components/ops-client"
+import {
+  AutoRefresh,
+  Meter,
+  ProbeBars,
+  ProxyNodes,
+} from "@/components/ops-client"
 import { Facts, PageHeader, PageTitle, Stat } from "@/components/ops"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import {
+  Card,
+  CardAction,
+  CardContent,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card"
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table"
 import { count, type Translate } from "@/lib/i18n"
 import {
   getPgStatus,
@@ -16,7 +36,7 @@ import {
   type Probe,
   type ProxyStats,
 } from "@/lib/ops"
-import { cn, fmtBytes, fmtNum, quotaLevel } from "@/lib/utils"
+import { cn, fmtBytes, fmtBytesOf, fmtNum, quotaLevel } from "@/lib/utils"
 
 export async function generateMetadata(): Promise<Metadata> {
   const t = await getT()
@@ -105,7 +125,9 @@ export default async function Status() {
                       `${okHour.length}/${lastHour.length} probes OK in the last hour`,
                       `最近 1 小时探测 ${okHour.length}/${lastHour.length} 次成功`
                     )
-                  : t("No watchdog probes yet", "看门狗还没有探测结果")
+                  : p.watchdog.interval_sec
+                    ? t("No watchdog probes yet", "看门狗还没有探测结果")
+                    : t("Watchdog off", "看门狗没开")
                 : t("The stats endpoint doesn't answer", "统计接口连不上")
             }
           />
@@ -156,7 +178,7 @@ export default async function Status() {
         </div>
 
         {p ? (
-          <ProxyCard t={t} p={p} lastHour={lastHour} now={now} />
+          <Proxy t={t} p={p} lastHour={lastHour} now={now} />
         ) : (
           <Alert className="border-destructive/15 bg-destructive/5 text-destructive">
             <RiErrorWarningLine />
@@ -300,7 +322,9 @@ export default async function Status() {
   )
 }
 
-function ProxyCard({
+/** subpool's /stats as the sections of its old dashboard: the pool in three numbers, each
+ * subscription, the watchdog's probes and every node. */
+function Proxy({
   t,
   p,
   lastHour,
@@ -312,153 +336,250 @@ function ProxyCard({
   now: number
 }) {
   const { pool, watchdog, subscribe } = p
-  // Right after a start every node is still unchecked, so "no available node" waits for the checks.
-  const badSubs =
-    subscribe.sources?.filter(
-      (s) => s.error || (!s.available && pool.uptime_sec >= 30)
-    ).length ?? 0
-  // Traffic nearly used up, or an expiry near or past, as the panels report them.
-  const quotaNotes = (subscribe.sources ?? []).flatMap((s) => {
-    if (!s.quota) return []
-    const q = quotaLevel(s.quota, now)
-    const name = s.name.replace(/^https?:\/\//, "")
-    const day = s.quota.expire ? t.day(s.quota.expire) : ""
-    return [
-      q.traffic && {
-        level: q.traffic,
-        text: t(
-          `${name} has used ${Math.round(q.share! * 100)}% of its traffic.`,
-          `${name} 流量已用 ${Math.round(q.share! * 100)}%。`
-        ),
-      },
-      q.expiry && {
-        level: q.expiry,
-        text:
-          q.days! < 0
-            ? t(`${name} expired ${day}.`, `${name} ${day}已过期。`)
-            : t(
-                `${name} expires ${day} (${q.days} d).`,
-                `${name} ${day}到期（${q.days} 天）。`
-              ),
-      },
-    ].filter((x) => !!x)
-  })
-  const probes = watchdog.probes
-  const recent = probes.slice(-60)
+  const dials = pool.dial_ok + pool.dial_fail
+  // A pool always loses some dials to dead nodes; only a high share is worth flagging.
+  const failShare = dials ? pool.dial_fail / dials : 0
   const okHour = lastHour.filter((x) => x.ms >= 0)
+  const probes = watchdog.probes
+  const last = probes.at(-1)
   const lastFail = probes.findLast((x) => x.ms < 0)
   const loaded = t.time(Date.parse(subscribe.at) / 1000)
 
   return (
-    <Card className="py-2">
-      <CardHeader className="pt-4">
-        <CardTitle>{t("Proxy subpool", "代理 subpool")}</CardTitle>
-      </CardHeader>
-      <CardContent className="flex flex-col gap-4">
-        <Facts
-          rows={[
-            [t("Version", "版本"), p.version],
-            [t("Up for", "已运行"), t.uptime(pool.uptime_sec)],
-            [
-              t("Strategy", "调度"),
-              t(
-                `${pool.strategy}, nodes checked every ${pool.check_interval_sec} s`,
-                `${pool.strategy}，每 ${pool.check_interval_sec} 秒检测一次节点`
-              ),
-            ],
-            [
-              t("Subscriptions", "订阅"),
-              <span key="v">
-                {subscribe.error ? (
-                  <span className="text-destructive">
-                    {t(
-                      `Loading failed at ${loaded}: ${subscribe.error}`,
-                      `${loaded} 加载失败：${subscribe.error}`
-                    )}
-                  </span>
-                ) : (
-                  t(
-                    `Loaded at ${loaded}, ${count(subscribe.nodes, "node")}; refreshed every hour. `,
-                    `${loaded} 加载，${subscribe.nodes} 个节点；每小时刷新。`
-                  )
-                )}
-                {badSubs > 0 && (
-                  <span className="text-destructive">
-                    {t(
-                      `${badSubs} ${badSubs === 1 ? "subscription failed to load or has" : "subscriptions failed to load or have"} no available node.`,
-                      `${badSubs} 个订阅拉取失败或没有可用节点。`
-                    )}
-                  </span>
-                )}
-                <Link
-                  href="/config?tab=subpool"
-                  className="ml-1 underline-offset-4 hover:underline"
-                >
-                  {t("See each subscription", "各个订阅")}
-                </Link>
-                {quotaNotes.map((x) => (
-                  <span
-                    key={x.text}
-                    className={cn(
-                      "block",
-                      x.level === "bad"
-                        ? "text-destructive"
-                        : "text-amber-700 dark:text-amber-400"
-                    )}
-                  >
-                    {x.text}
-                  </span>
-                ))}
-              </span>,
-            ],
-            [
-              t("Watchdog", "看门狗"),
-              watchdog.interval_sec
-                ? t(
-                    `Fetches ${watchdog.target} through the proxy port every ${watchdog.interval_sec} s` +
-                      (watchdog.fail_limit
-                        ? `; restarts subpool after ${watchdog.fail_limit} failures in a row while nodes are available`
-                        : ""),
-                    `每 ${watchdog.interval_sec} 秒经代理端口抓一次 ${watchdog.target}` +
-                      (watchdog.fail_limit
-                        ? `；有可用节点却连续 ${watchdog.fail_limit} 次失败就自动重启`
-                        : "")
-                  )
-                : t("Off", "没开"),
-            ],
-            [
-              t("Dials", "拨号"),
-              t(
-                `${fmtNum(pool.dial_ok)} OK, ${fmtNum(pool.dial_fail)} failed since the start`,
-                `启动以来成功 ${fmtNum(pool.dial_ok)} 次，失败 ${fmtNum(pool.dial_fail)} 次`
-              ),
-            ],
-          ]}
+    <>
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 pt-2">
+        <h2 className="text-lg font-semibold">
+          {t("Proxy subpool", "代理 subpool")}
+        </h2>
+        <span className="text-sm text-muted-foreground">
+          {[
+            p.version,
+            t(
+              `up ${t.uptime(pool.uptime_sec)}`,
+              `已运行 ${t.uptime(pool.uptime_sec)}`
+            ),
+            pool.strategy,
+            t(
+              `nodes checked every ${pool.check_interval_sec} s`,
+              `每 ${pool.check_interval_sec} 秒检测节点`
+            ),
+          ].join(" · ")}
+        </span>
+      </div>
+
+      <div className="grid gap-3 sm:grid-cols-3 md:gap-4">
+        <Stat
+          label={t("Available nodes", "可用节点")}
+          value={fmtNum(pool.available_nodes)}
+          unit={`/ ${fmtNum(pool.total_nodes)}`}
+          note={
+            <Meter
+              value={pool.available_nodes}
+              max={pool.total_nodes}
+              className="mt-1.5"
+            />
+          }
         />
-        {recent.length > 0 && (
-          <div className="flex flex-col gap-2">
-            <span className="flex flex-wrap items-baseline justify-between gap-2 text-sm">
-              <span className="font-medium">
-                {t("The last 60 probes", "最近 60 次探测")}
-              </span>
-              <span className="text-xs text-muted-foreground tabular-nums">
-                {t(
-                  `${okHour.length}/${lastHour.length} OK in the last hour`,
-                  `最近 1 小时 ${okHour.length}/${lastHour.length} 次成功`
-                )}
-                {okHour.length > 0 &&
-                  t(
-                    `, ${ms(okHour.reduce((a, x) => a + x.ms, 0) / okHour.length)} on average`,
-                    `，平均 ${ms(okHour.reduce((a, x) => a + x.ms, 0) / okHour.length)}`
-                  )}
-                {probes.length > lastHour.length &&
-                  t(
-                    ` · last ${t.uptime(probes.length * watchdog.interval_sec)}: ${pct(probes.filter((x) => x.ms >= 0).length, probes.length)}`,
-                    ` · 最近 ${t.uptime(probes.length * watchdog.interval_sec)} ${pct(probes.filter((x) => x.ms >= 0).length, probes.length)}`
-                  )}
-              </span>
+        <Stat
+          label={t("Dials", "拨号")}
+          value={fmtNum(dials)}
+          note={
+            <span className={cn(failShare > 0.1 && "text-destructive")}>
+              {failShare > 0.1 && "✕ "}
+              {t(
+                `${fmtNum(pool.dial_fail)} failed`,
+                `失败 ${fmtNum(pool.dial_fail)} 次`
+              )}
+              {pool.dial_fail > 0 && ` · ${pct(pool.dial_fail, dials)}`}
             </span>
-            <ProbeBars probes={recent} />
+          }
+        />
+        <Stat
+          label={t("Watchdog, last hour", "看门狗（近一小时）")}
+          value={watchdog.interval_sec ? okHour.length : t("Off", "没开")}
+          unit={watchdog.interval_sec ? `/ ${lastHour.length}` : undefined}
+          note={
+            !watchdog.interval_sec ? undefined : watchdog.fails_in_a_row ? (
+              <span className="text-destructive">
+                {t(
+                  `✕ failed ${watchdog.fails_in_a_row} in a row`,
+                  `✕ 连续失败 ${watchdog.fails_in_a_row} 次`
+                )}
+              </span>
+            ) : okHour.length ? (
+              t(
+                `${ms(okHour.reduce((a, x) => a + x.ms, 0) / okHour.length)} on average`,
+                `平均 ${ms(okHour.reduce((a, x) => a + x.ms, 0) / okHour.length)}`
+              )
+            ) : last ? undefined : (
+              t("No probes yet", "还没有探测")
+            )
+          }
+        />
+      </div>
+
+      <Card className="gap-3 py-2">
+        <CardHeader className="pt-4">
+          <CardTitle className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            {t("Subscriptions", "订阅")}
+            <span
+              className={cn(
+                "text-sm font-normal",
+                subscribe.error ? "text-destructive" : "text-muted-foreground"
+              )}
+            >
+              {subscribe.error
+                ? `✕ ${subscribe.error}`
+                : t(`loaded ${loaded}`, `${loaded} 加载`)}
+            </span>
+          </CardTitle>
+          <CardAction>
+            <Link
+              href="/config?tab=subpool"
+              className="text-sm underline-offset-4 hover:underline"
+            >
+              {t("Edit", "编辑")}
+            </Link>
+          </CardAction>
+        </CardHeader>
+        <Table>
+          <TableHeader>
+            <TableRow className="hover:bg-transparent">
+              <TableHead className="pl-4 sm:pl-6">
+                {t("Subscription", "订阅")}
+              </TableHead>
+              <TableHead className="hidden sm:table-cell">
+                {t("Nodes", "节点")}
+              </TableHead>
+              <TableHead>{t("Traffic", "流量")}</TableHead>
+              <TableHead className="pr-4 sm:pr-3">
+                {t("Expires", "到期")}
+              </TableHead>
+              <TableHead className="hidden pr-4 sm:table-cell sm:pr-6">
+                {t("Load", "加载")}
+              </TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {(subscribe.sources ?? []).map((s, i) => {
+              const q = s.quota && quotaLevel(s.quota, now)
+              const day = s.quota?.expire ? t.day(s.quota.expire) : ""
+              return (
+                <Fragment key={`${i}-${s.name}`}>
+                  <TableRow className={cn(s.error && "border-b-0")}>
+                    <TableCell className="w-full max-w-0 pl-4 sm:pl-6">
+                      <span className="block truncate" title={s.name}>
+                        {s.kind === "file"
+                          ? t(`File ${s.name}`, `文件 ${s.name}`)
+                          : s.name.replace(/^https?:\/\//, "")}
+                      </span>
+                    </TableCell>
+                    <TableCell className="hidden sm:table-cell">
+                      <span className="flex items-center gap-3 tabular-nums">
+                        <Meter
+                          value={s.available}
+                          max={s.nodes}
+                          className="w-20"
+                        />
+                        {s.available} / {s.nodes}
+                      </span>
+                    </TableCell>
+                    <TableCell>
+                      {q && q.share != null ? (
+                        // phones: the meter goes under the numbers, where it costs no width
+                        <span className="flex flex-col-reverse gap-1 tabular-nums sm:flex-row sm:items-center sm:gap-3">
+                          <Meter
+                            value={q.used}
+                            max={s.quota!.total}
+                            level={q.traffic}
+                            className="sm:w-20"
+                          />
+                          {fmtBytesOf(q.used, s.quota!.total)}
+                        </span>
+                      ) : (
+                        "—"
+                      )}
+                    </TableCell>
+                    <TableCell className="pr-4 tabular-nums sm:pr-3">
+                      {!q ? (
+                        "—"
+                      ) : q.days == null ? (
+                        <span className="text-muted-foreground">
+                          {t("never", "不过期")}
+                        </span>
+                      ) : q.days < 0 ? (
+                        <span className="text-destructive">
+                          {t(`✕ expired ${day}`, `✕ ${day}已过期`)}
+                        </span>
+                      ) : (
+                        <>
+                          {q.expiry && (
+                            <span className="text-amber-500">▲ </span>
+                          )}
+                          {day}
+                          <span className="hidden text-muted-foreground sm:inline">
+                            {t(` · ${q.days} d`, ` · ${q.days} 天`)}
+                          </span>
+                        </>
+                      )}
+                    </TableCell>
+                    <TableCell className="hidden pr-4 text-muted-foreground tabular-nums sm:table-cell sm:pr-6">
+                      {t.ms(s.ms)}
+                    </TableCell>
+                  </TableRow>
+                  {s.error && (
+                    <TableRow className="hover:bg-transparent">
+                      <TableCell
+                        colSpan={5}
+                        className="pt-0 pr-4 pl-4 font-mono text-xs [overflow-wrap:anywhere] whitespace-normal text-destructive sm:pr-6 sm:pl-6"
+                      >
+                        ✕ {s.error}
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </Fragment>
+              )
+            })}
+          </TableBody>
+        </Table>
+      </Card>
+
+      {watchdog.interval_sec > 0 && (
+        <Card>
+          <CardHeader>
+            <CardTitle className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+              {t("Watchdog", "看门狗")}
+              <span className="text-sm font-normal text-muted-foreground">
+                {[
+                  watchdog.target,
+                  t(
+                    `every ${watchdog.interval_sec} s`,
+                    `每 ${watchdog.interval_sec} 秒`
+                  ),
+                  watchdog.fail_limit &&
+                    t(
+                      `restarts after ${watchdog.fail_limit} failures in a row`,
+                      `连续失败 ${watchdog.fail_limit} 次就重启`
+                    ),
+                  probes.length > lastHour.length &&
+                    t(
+                      `${pct(probes.filter((x) => x.ms >= 0).length, probes.length)} OK over ${t.uptime(probes.length * watchdog.interval_sec)}`,
+                      `最近 ${t.uptime(probes.length * watchdog.interval_sec)} 成功 ${pct(probes.filter((x) => x.ms >= 0).length, probes.length)}`
+                    ),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </span>
+            </CardTitle>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-2">
+            {probes.length ? (
+              <ProbeBars probes={probes} />
+            ) : (
+              <span className="text-muted-foreground">
+                {t("No probes yet", "还没有探测")}
+              </span>
+            )}
             {lastFail && (
               <span className="font-mono text-xs break-all text-muted-foreground">
                 {t(
@@ -467,11 +588,13 @@ function ProxyCard({
                 )}
               </span>
             )}
-          </div>
-        )}
-      </CardContent>
+          </CardContent>
+        </Card>
+      )}
 
-      <ProxyNodes nodes={p.nodes} />
-    </Card>
+      <Card className="gap-3 py-2">
+        <ProxyNodes nodes={p.nodes} />
+      </Card>
+    </>
   )
 }
