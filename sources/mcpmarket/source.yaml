@@ -3,7 +3,7 @@ name: MCP Market
 enabled: true
 schedule: hourly
 timeout: 5m
-retries: 0
+retries: 2
 proxy: none
 
 fetch:

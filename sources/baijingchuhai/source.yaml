@@ -3,7 +3,7 @@ name: 白鲸出海
 enabled: true
 schedule: hourly
 timeout: 5m
-retries: 0
+retries: 2
 proxy: none
 
 fetch:
