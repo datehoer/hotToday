@@ -1,6 +1,8 @@
 "use client"
 
 import {
+  RiArrowDownLine,
+  RiArrowUpLine,
   RiChatAiLine,
   RiCheckLine,
   RiDashboardLine,
@@ -101,6 +103,9 @@ import {
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
 import type {
+  Probe,
+  ProxyStats,
+  Quota,
   RepairLimit,
   Reply,
   SpiderConfig,
@@ -109,7 +114,7 @@ import type {
   SubpoolKey,
 } from "@/lib/ops"
 import { T, type Lang } from "@/lib/i18n"
-import { cn } from "@/lib/utils"
+import { clock, cn, fmtBytesOf, quotaLevel } from "@/lib/utils"
 
 const LangContext = createContext<Lang>("en")
 
@@ -563,6 +568,111 @@ export function StackBars({
             )}
           </Bar>
         ))}
+      </BarChart>
+    </ChartContainer>
+  )
+}
+
+/** subpool's watchdog probes, one column per probe, as tall as it took; a failed probe is a ✕ on the
+ * baseline. There is a slot for each of the last `slots`, so the newest is always at the right. */
+export function ProbeBars({
+  probes,
+  slots = 60,
+}: {
+  probes: Probe[]
+  slots?: number
+}) {
+  const t = useT()
+  const recent = probes.slice(-slots)
+  const data = [
+    ...Array.from({ length: slots - recent.length }, () => ({
+      clock: "",
+      ms: null as number | null,
+      probe: null as Probe | null,
+    })),
+    ...recent.map((p) => ({
+      clock: clock.format(p.t * 1000),
+      ms: Math.max(0, p.ms),
+      probe: p as Probe | null,
+    })),
+  ]
+  const short = (v: number) =>
+    v >= 1000 ? `${+(v / 1000).toFixed(1)}\u00a0s` : v ? `${v}\u00a0ms` : "0"
+  return (
+    <ChartContainer
+      config={{ ms: { label: t("Latency", "延迟"), color: "var(--chart-3)" } }}
+      className="aspect-auto h-[160px] w-full"
+    >
+      <BarChart data={data} margin={{ top: 8, left: 0, right: 14 }}>
+        <CartesianGrid vertical={false} />
+        <XAxis
+          dataKey="clock"
+          tickLine={false}
+          axisLine={false}
+          tickMargin={6}
+          interval="preserveStartEnd"
+          minTickGap={32}
+          fontSize={11}
+        />
+        <YAxis
+          width={56}
+          tickLine={false}
+          axisLine={false}
+          tickCount={4}
+          fontSize={11}
+          tickFormatter={short}
+        />
+        <ChartTooltip
+          cursor={false}
+          content={
+            <ChartTooltipContent
+              labelFormatter={(_, p) => {
+                const probe: Probe | null = p[0]?.payload.probe
+                return probe ? t.time(probe.t) : t("No probe yet", "还没有探测")
+              }}
+              formatter={(_, __, item) => {
+                const probe: Probe | null = item.payload.probe
+                if (!probe) return null
+                return probe.ms < 0 ? (
+                  <span className="font-mono break-all text-destructive">
+                    {t(
+                      `✕ ${probe.err ?? "failed"}`,
+                      `✕ ${probe.err ?? "失败"}`
+                    )}
+                  </span>
+                ) : (
+                  <TooltipRow
+                    label={t("Latency", "延迟")}
+                    value={`${probe.ms.toLocaleString("en-US")} ms`}
+                  />
+                )
+              }}
+            />
+          }
+        />
+        <Bar
+          dataKey="ms"
+          fill="var(--color-ms)"
+          maxBarSize={24}
+          isAnimationActive={false}
+          shape={(props: BarShapeProps) => {
+            const probe: Probe | null = props.payload.probe
+            if (!probe) return <g />
+            if (probe.ms >= 0)
+              return <Rectangle {...props} radius={[4, 4, 0, 0]} />
+            const c = props.x + props.width / 2
+            const b = props.y - 6
+            const d = Math.min(4, props.width / 2)
+            return (
+              <path
+                d={`M${c - d},${b - d}L${c + d},${b + d}M${c + d},${b - d}L${c - d},${b + d}`}
+                stroke="var(--destructive)"
+                strokeWidth={2}
+                strokeLinecap="round"
+              />
+            )
+          }}
+        />
       </BarChart>
     </ChartContainer>
   )
@@ -1538,8 +1648,53 @@ export type SubscriptionRow = {
     nodes: number
     available: number
     ms: number
+    quota?: Quota
     error?: string
   } | null // null: subpool hasn't loaded this line (the file changed since it started)
+}
+
+/** A subscription's traffic as a meter and its expiry, as its panel last reported them. */
+function QuotaLine({ quota, now }: { quota: Quota; now: number }) {
+  const t = useT()
+  const q = quotaLevel(quota, now)
+  const day = quota.expire ? t.day(quota.expire) : ""
+  return (
+    <>
+      {q.share != null && (
+        <span className="inline-flex items-center gap-2">
+          <i className="h-1.5 w-12 overflow-hidden rounded-full bg-muted">
+            <i
+              className={cn(
+                "block h-full rounded-full",
+                q.traffic === "bad"
+                  ? "bg-destructive"
+                  : q.traffic === "warn"
+                    ? "bg-amber-500"
+                    : "bg-primary"
+              )}
+              style={{ width: `${Math.min(100, q.share * 100)}%` }}
+            />
+          </i>
+          {t(
+            `${fmtBytesOf(q.used, quota.total)} used`,
+            `已用 ${fmtBytesOf(q.used, quota.total)}`
+          )}
+        </span>
+      )}
+      <span className={cn(q.expiry === "bad" && "text-destructive")}>
+        {q.days == null ? (
+          t("never expires", "不过期")
+        ) : q.days < 0 ? (
+          t(`✕ expired ${day}`, `✕ ${day}已过期`)
+        ) : (
+          <>
+            {q.expiry && <span className="text-amber-500">▲ </span>}
+            {t(`expires ${day} (${q.days} d)`, `${day}到期（${q.days} 天）`)}
+          </>
+        )}
+      </span>
+    </>
+  )
 }
 
 type SubscriptionEdit = {
@@ -1553,9 +1708,11 @@ type SubscriptionEdit = {
 export function Subscriptions({
   rows,
   checking,
+  now,
 }: {
   rows: SubscriptionRow[]
   checking: boolean // subpool just started: its first health checks are still running
+  now: number // when subpool answered, for the days to expiry
 }) {
   const t = useT()
   const action = useAction()
@@ -1637,14 +1794,22 @@ export function Subscriptions({
                     </span>
                   )}
                   {/* phones have no room for the status column: the badge goes under the link */}
-                  <span className="mt-1 flex items-center gap-2 text-xs text-muted-foreground tabular-nums sm:hidden">
-                    {badge}
-                    {s &&
-                      !s.error &&
-                      t(
-                        `${s.available} / ${s.nodes} available`,
-                        `${s.available} / ${s.nodes} 可用`
-                      )}
+                  <span
+                    className={cn(
+                      "mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums",
+                      !s?.quota && "sm:hidden"
+                    )}
+                  >
+                    <span className="contents sm:hidden">
+                      {badge}
+                      {s &&
+                        !s.error &&
+                        t(
+                          `${s.available} / ${s.nodes} available`,
+                          `${s.available} / ${s.nodes} 可用`
+                        )}
+                    </span>
+                    {s?.quota && <QuotaLine quota={s.quota} now={now} />}
                   </span>
                 </TableCell>
                 <TableCell className="hidden sm:table-cell">{badge}</TableCell>
@@ -1806,6 +1971,247 @@ export function Subscriptions({
           </div>
         )}
       </ActionDialog>
+    </>
+  )
+}
+
+type ProxyNode = ProxyStats["nodes"][number]
+const NODE_STATES = {
+  all: ["All", "全部"],
+  up: ["Available", "可用"],
+  down: ["Unavailable", "不可用"],
+} as const
+type NodeState = keyof typeof NODE_STATES
+// d is 1 or -1 (descending). Unmeasured latency (0) goes last either way.
+type NodeOrder = (a: ProxyNode, b: ProxyNode, d: number) => number
+const byLatency: NodeOrder = (a, b, d) =>
+  Number(!a.latency_ms) - Number(!b.latency_ms) ||
+  d * (a.latency_ms - b.latency_ms)
+const NODE_COLUMNS: {
+  key: string
+  label: readonly [string, string]
+  order: NodeOrder
+  className?: string
+}[] = [
+  {
+    key: "addr",
+    label: ["Address", "地址"],
+    order: (a, b, d) => d * a.addr.localeCompare(b.addr),
+    className: "pl-4 sm:pl-6",
+  },
+  {
+    key: "kind",
+    label: ["Protocol", "协议"],
+    order: (a, b, d) => d * a.kind.localeCompare(b.kind),
+    className: "hidden sm:table-cell",
+  },
+  {
+    // available first, then fastest
+    key: "state",
+    label: ["Status", "状态"],
+    order: (a, b, d) =>
+      d * (Number(b.enabled) - Number(a.enabled)) || byLatency(a, b, 1),
+  },
+  { key: "latency", label: ["Latency", "延迟"], order: byLatency },
+  {
+    key: "failures",
+    label: ["Failures in a row", "连续失败"],
+    order: (a, b, d) => d * (a.failures - b.failures),
+    className: "hidden pr-4 sm:table-cell sm:pr-6",
+  },
+]
+type NodeSort = { by: string; desc: boolean }
+
+// A node's key: address and protocol, numbered when a subscription lists the same one twice.
+function keyNodes(nodes: ProxyNode[]) {
+  const seen = new Map<string, number>()
+  return nodes.map((n) => {
+    const k = `${n.addr}|${n.kind}`
+    seen.set(k, (seen.get(k) ?? 0) + 1)
+    return { key: `${k}|${seen.get(k)}`, n }
+  })
+}
+
+function sortNodes(entries: { key: string; n: ProxyNode }[], sort: NodeSort) {
+  const order = NODE_COLUMNS.find((c) => c.key === sort.by)!.order
+  return entries
+    .toSorted((a, b) => order(a.n, b.n, sort.desc ? -1 : 1))
+    .map((e) => e.key)
+}
+
+/** subpool's nodes, filtered by state, protocol and address. Rows keep their place when the page
+ * refreshes, so nothing moves while you read; a column header sorts them again. */
+export function ProxyNodes({ nodes }: { nodes: ProxyNode[] }) {
+  const t = useT()
+  const [state, setState] = useState<NodeState>("all")
+  const [kind, setKind] = useState("")
+  const [query, setQuery] = useState("")
+  const [sort, setSort] = useState<NodeSort>({ by: "state", desc: false })
+  const entries = keyNodes(nodes)
+  const [order, setOrder] = useState(() => ({
+    nodes,
+    keys: sortNodes(entries, sort),
+  }))
+  if (order.nodes !== nodes) {
+    // a refresh: known nodes stay where they are, new ones go after them in the current order
+    const now = new Set(entries.map((e) => e.key))
+    const kept = order.keys.filter((k) => now.has(k))
+    const known = new Set(kept)
+    setOrder({
+      nodes,
+      keys: [
+        ...kept,
+        ...sortNodes(
+          entries.filter((e) => !known.has(e.key)),
+          sort
+        ),
+      ],
+    })
+  }
+  const byKey = new Map(entries.map((e) => [e.key, e.n]))
+  const q = query.trim().toLowerCase()
+  const shown = order.keys
+    .map((k) => [k, byKey.get(k)] as const)
+    .filter(
+      (e): e is readonly [string, ProxyNode] =>
+        !!e[1] &&
+        (state === "all" || e[1].enabled === (state === "up")) &&
+        (!kind || e[1].kind === kind) &&
+        (!q || e[1].addr.toLowerCase().includes(q))
+    )
+  const kinds = new Map<string, { up: number; all: number }>()
+  for (const n of nodes) {
+    const c = kinds.get(n.kind) ?? { up: 0, all: 0 }
+    kinds.set(n.kind, { up: c.up + Number(n.enabled), all: c.all + 1 })
+  }
+  const resort = (by: string) => {
+    const next = { by, desc: sort.by === by && !sort.desc }
+    setSort(next)
+    setOrder({ nodes, keys: sortNodes(entries, next) })
+  }
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-2 sm:px-6">
+        <span className="text-sm font-medium">{t("Nodes", "节点")}</span>
+        <span className="inline-flex h-9 w-fit items-center rounded-3xl bg-muted p-1 text-sm">
+          {(Object.keys(NODE_STATES) as NodeState[]).map((s) => (
+            <button
+              key={s}
+              type="button"
+              aria-pressed={state === s}
+              onClick={() => setState(s)}
+              className="inline-flex h-full items-center gap-1.5 rounded-lg px-3 font-medium text-foreground/60 transition-colors hover:text-foreground aria-pressed:bg-background aria-pressed:text-foreground aria-pressed:shadow-sm"
+            >
+              {t(...NODE_STATES[s])}
+              <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                {s === "all"
+                  ? nodes.length
+                  : nodes.filter((n) => n.enabled === (s === "up")).length}
+              </span>
+            </button>
+          ))}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 px-4 sm:px-6">
+        {[...kinds]
+          .toSorted((a, b) => b[1].all - a[1].all)
+          .map(([k, c]) => (
+            <Button
+              key={k}
+              variant={kind === k ? "secondary" : "outline"}
+              size="sm"
+              aria-pressed={kind === k}
+              onClick={() => setKind(kind === k ? "" : k)}
+            >
+              {k}
+              <span className="text-xs font-normal text-muted-foreground tabular-nums">
+                {c.up}/{c.all}
+              </span>
+            </Button>
+          ))}
+        <Input
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder={t("Filter addresses", "筛选地址")}
+          aria-label={t("Filter addresses", "筛选地址")}
+          autoComplete="off"
+          spellCheck={false}
+          className="h-8 w-full sm:ml-auto sm:w-56"
+        />
+      </div>
+      {/* a fixed height, so filtering doesn't move the cards below; the header stays in view */}
+      <div className="h-[480px] overflow-y-auto [&>[data-slot=table-container]]:overflow-x-visible">
+        <Table>
+          <TableHeader className="sticky top-0 z-10 bg-card">
+            <TableRow className="hover:bg-transparent">
+              {NODE_COLUMNS.map((c) => (
+                <TableHead
+                  key={c.key}
+                  className={c.className}
+                  aria-sort={
+                    sort.by === c.key
+                      ? sort.desc
+                        ? "descending"
+                        : "ascending"
+                      : undefined
+                  }
+                >
+                  <button
+                    type="button"
+                    onClick={() => resort(c.key)}
+                    className="inline-flex items-center gap-1 hover:text-foreground"
+                  >
+                    {t(...c.label)}
+                    {sort.by === c.key &&
+                      (sort.desc ? (
+                        <RiArrowDownLine className="size-3.5" />
+                      ) : (
+                        <RiArrowUpLine className="size-3.5" />
+                      ))}
+                  </button>
+                </TableHead>
+              ))}
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {shown.map(([k, x]) => (
+              <TableRow key={k}>
+                <TableCell className="w-full max-w-0 pl-4 sm:pl-6">
+                  <span
+                    className="block truncate font-mono text-xs"
+                    title={x.addr}
+                  >
+                    {/* chains list every hop ("a:443,b:443"); the first is where traffic enters */}
+                    {x.addr.split(",")[0]}
+                  </span>
+                </TableCell>
+                <TableCell className="hidden text-muted-foreground sm:table-cell">
+                  {x.kind}
+                </TableCell>
+                <TableCell>
+                  {x.enabled ? (
+                    <Badge variant="outline">{t(...NODE_STATES.up)}</Badge>
+                  ) : (
+                    <Badge variant="secondary">{t(...NODE_STATES.down)}</Badge>
+                  )}
+                </TableCell>
+                <TableCell className="text-muted-foreground tabular-nums">
+                  {x.latency_ms ? `${x.latency_ms} ms` : "—"}
+                </TableCell>
+                <TableCell className="hidden pr-4 text-muted-foreground tabular-nums sm:table-cell sm:pr-6">
+                  {x.failures}
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+        {!shown.length && (
+          <p className="px-4 py-6 text-center text-sm text-muted-foreground sm:px-6">
+            {t("No node matches", "没有符合的节点")}
+          </p>
+        )}
+      </div>
     </>
   )
 }

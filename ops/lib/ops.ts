@@ -636,8 +636,17 @@ export async function getSourceFiles(id: string) {
 // Live status for /status. The proxy pool (/srv/projects/subpool, subpool.service) serves its own
 // stats on localhost; node addresses are masked like every other address on the site.
 export type Probe = { t: number; ms: number; err?: string }
+// A subscription's traffic in bytes and its expiry in Unix seconds (absent: never), as its panel
+// reports them in the subscription-userinfo header.
+export type Quota = {
+  upload: number
+  download: number
+  total: number
+  expire?: number
+}
 export type ProxyStats = {
   version: string
+  time: string // when subpool answered
   pool: {
     total_nodes: number
     available_nodes: number
@@ -658,6 +667,7 @@ export type ProxyStats = {
       nodes: number
       available: number // of its nodes, how many pass health checks now
       ms: number
+      quota?: Quota // when the panel sends one
       error?: string
     }[]
   }

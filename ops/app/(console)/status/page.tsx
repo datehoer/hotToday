@@ -2,19 +2,11 @@ import { RiErrorWarningLine } from "@remixicon/react"
 import type { Metadata } from "next"
 import Link from "next/link"
 
-import { AutoRefresh, LoadMore } from "@/components/ops-client"
-import { Facts, PageHeader, PageTitle, PillNav, Stat } from "@/components/ops"
+import { AutoRefresh, ProbeBars, ProxyNodes } from "@/components/ops-client"
+import { Facts, PageHeader, PageTitle, Stat } from "@/components/ops"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
-import {
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
-} from "@/components/ui/table"
 import { count, type Translate } from "@/lib/i18n"
 import {
   getPgStatus,
@@ -24,20 +16,12 @@ import {
   type Probe,
   type ProxyStats,
 } from "@/lib/ops"
-import { cn, fmtBytes, fmtNum, listSize } from "@/lib/utils"
+import { cn, fmtBytes, fmtNum, quotaLevel } from "@/lib/utils"
 
 export async function generateMetadata(): Promise<Metadata> {
   const t = await getT()
   return { title: t("Status", "状态") }
 }
-
-const NODES = 50 // per page
-const NODE_FILTERS = {
-  all: ["All", "全部"],
-  up: ["Available", "可用"],
-  down: ["Unavailable", "不可用"],
-} as const
-type NodeFilter = keyof typeof NODE_FILTERS
 
 const pct = (part: number, whole: number) =>
   whole ? `${((part / whole) * 100).toFixed(1)}%` : "—"
@@ -59,15 +43,8 @@ function Health({
   )
 }
 
-export default async function Status({
-  searchParams,
-}: {
-  searchParams: Promise<{ nodes?: string; n?: string }>
-}) {
-  const query = await searchParams
+export default async function Status() {
   const t = await getT()
-  const filter: NodeFilter =
-    query.nodes === "up" || query.nodes === "down" ? query.nodes : "all"
   const [proxy, pg, redis] = await Promise.all([
     getProxyStats(),
     getPgStatus(),
@@ -179,13 +156,7 @@ export default async function Status({
         </div>
 
         {p ? (
-          <ProxyCard
-            t={t}
-            p={p}
-            lastHour={lastHour}
-            filter={filter}
-            n={listSize(query.n, NODES, 2000)}
-          />
+          <ProxyCard t={t} p={p} lastHour={lastHour} now={now} />
         ) : (
           <Alert className="border-destructive/15 bg-destructive/5 text-destructive">
             <RiErrorWarningLine />
@@ -333,14 +304,12 @@ function ProxyCard({
   t,
   p,
   lastHour,
-  filter,
-  n,
+  now,
 }: {
   t: Translate
   p: ProxyStats
   lastHour: Probe[]
-  filter: NodeFilter
-  n: number
+  now: number
 }) {
   const { pool, watchdog, subscribe } = p
   // Right after a start every node is still unchecked, so "no available node" waits for the checks.
@@ -348,29 +317,36 @@ function ProxyCard({
     subscribe.sources?.filter(
       (s) => s.error || (!s.available && pool.uptime_sec >= 30)
     ).length ?? 0
+  // Traffic nearly used up, or an expiry near or past, as the panels report them.
+  const quotaNotes = (subscribe.sources ?? []).flatMap((s) => {
+    if (!s.quota) return []
+    const q = quotaLevel(s.quota, now)
+    const name = s.name.replace(/^https?:\/\//, "")
+    const day = s.quota.expire ? t.day(s.quota.expire) : ""
+    return [
+      q.traffic && {
+        level: q.traffic,
+        text: t(
+          `${name} has used ${Math.round(q.share! * 100)}% of its traffic.`,
+          `${name} 流量已用 ${Math.round(q.share! * 100)}%。`
+        ),
+      },
+      q.expiry && {
+        level: q.expiry,
+        text:
+          q.days! < 0
+            ? t(`${name} expired ${day}.`, `${name} ${day}已过期。`)
+            : t(
+                `${name} expires ${day} (${q.days} d).`,
+                `${name} ${day}到期（${q.days} 天）。`
+              ),
+      },
+    ].filter((x) => !!x)
+  })
   const probes = watchdog.probes
-  // One slot per probe for the last 60, grey until the watchdog has run that long.
   const recent = probes.slice(-60)
-  const slots = [
-    ...Array(60 - recent.length).fill(null),
-    ...recent,
-  ] as (Probe | null)[]
   const okHour = lastHour.filter((x) => x.ms >= 0)
   const lastFail = probes.findLast((x) => x.ms < 0)
-  const nodes = p.nodes
-    .filter((x) => filter === "all" || x.enabled === (filter === "up"))
-    // available first, fastest first; unmeasured latency (0) after the measured ones
-    .sort(
-      (a, b) =>
-        Number(b.enabled) - Number(a.enabled) ||
-        (a.latency_ms || 1e9) - (b.latency_ms || 1e9) ||
-        b.failures - a.failures
-    )
-  const href = (f: NodeFilter, size?: number) =>
-    `/status?${new URLSearchParams({
-      ...(f !== "all" && { nodes: f }),
-      ...(size && { n: String(size) }),
-    })}`
   const loaded = t.time(Date.parse(subscribe.at) / 1000)
 
   return (
@@ -420,6 +396,19 @@ function ProxyCard({
                 >
                   {t("See each subscription", "各个订阅")}
                 </Link>
+                {quotaNotes.map((x) => (
+                  <span
+                    key={x.text}
+                    className={cn(
+                      "block",
+                      x.level === "bad"
+                        ? "text-destructive"
+                        : "text-amber-700 dark:text-amber-400"
+                    )}
+                  >
+                    {x.text}
+                  </span>
+                ))}
               </span>,
             ],
             [
@@ -469,26 +458,7 @@ function ProxyCard({
                   )}
               </span>
             </span>
-            <span className="flex items-end gap-0.5" aria-hidden>
-              {slots.map((x, i) => (
-                <i
-                  key={x?.t ?? `empty-${i}`}
-                  title={
-                    x
-                      ? `${t.time(x.t)} ${x.ms >= 0 ? ms(x.ms) : t(`failed: ${x.err}`, `失败：${x.err}`)}`
-                      : t("no probe yet", "还没有探测")
-                  }
-                  className={cn(
-                    "h-[18px] min-w-0 flex-1 rounded-[2px]",
-                    !x
-                      ? "bg-muted"
-                      : x.ms >= 0
-                        ? "bg-primary/75"
-                        : "bg-destructive"
-                  )}
-                />
-              ))}
-            </span>
+            <ProbeBars probes={recent} />
             {lastFail && (
               <span className="font-mono text-xs break-all text-muted-foreground">
                 {t(
@@ -501,75 +471,7 @@ function ProxyCard({
         )}
       </CardContent>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 px-4 pt-2 sm:px-6">
-        <span className="text-sm font-medium">{t("Nodes", "节点")}</span>
-        <PillNav
-          items={(Object.keys(NODE_FILTERS) as NodeFilter[]).map((f) => ({
-            href: href(f),
-            label: t(...NODE_FILTERS[f]),
-            count: p.nodes.filter(
-              (x) => f === "all" || x.enabled === (f === "up")
-            ).length,
-            active: filter === f,
-          }))}
-        />
-      </div>
-      <Table>
-        <TableHeader>
-          <TableRow className="hover:bg-transparent">
-            <TableHead className="pl-4 sm:pl-6">
-              {t("Address", "地址")}
-            </TableHead>
-            <TableHead className="hidden sm:table-cell">
-              {t("Protocol", "协议")}
-            </TableHead>
-            <TableHead>{t("Status", "状态")}</TableHead>
-            <TableHead>{t("Latency", "延迟")}</TableHead>
-            <TableHead className="hidden pr-4 sm:table-cell sm:pr-6">
-              {t("Failures in a row", "连续失败")}
-            </TableHead>
-          </TableRow>
-        </TableHeader>
-        <TableBody>
-          {nodes.slice(0, n).map((x, i) => (
-            <TableRow key={`${x.addr}-${i}`}>
-              <TableCell className="w-full max-w-0 pl-4 sm:pl-6">
-                <span
-                  className="block truncate font-mono text-xs"
-                  title={x.addr}
-                >
-                  {/* chains list every hop ("a:443,b:443"); the first is where traffic enters */}
-                  {x.addr.split(",")[0]}
-                </span>
-              </TableCell>
-              <TableCell className="hidden text-muted-foreground sm:table-cell">
-                {x.kind}
-              </TableCell>
-              <TableCell>
-                {x.enabled ? (
-                  <Badge variant="outline">{t(...NODE_FILTERS.up)}</Badge>
-                ) : (
-                  <Badge variant="secondary">{t(...NODE_FILTERS.down)}</Badge>
-                )}
-              </TableCell>
-              <TableCell className="text-muted-foreground tabular-nums">
-                {x.latency_ms ? ms(x.latency_ms) : "—"}
-              </TableCell>
-              <TableCell className="hidden pr-4 text-muted-foreground tabular-nums sm:table-cell sm:pr-6">
-                {x.failures}
-              </TableCell>
-            </TableRow>
-          ))}
-        </TableBody>
-      </Table>
-      {nodes.length > n && (
-        <LoadMore href={href(filter, n + NODES)}>
-          {t(
-            `${Math.min(NODES, nodes.length - n)} more (${nodes.length} in all)`,
-            `再看 ${Math.min(NODES, nodes.length - n)} 个（共 ${nodes.length} 个）`
-          )}
-        </LoadMore>
-      )}
+      <ProxyNodes nodes={p.nodes} />
     </Card>
   )
 }
