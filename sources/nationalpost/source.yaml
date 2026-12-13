@@ -3,12 +3,12 @@ name: National Post
 enabled: true
 schedule: hourly
 timeout: 30s
-retries: 1
+retries: 2
 proxy: none
 
 fetch:
-  type: rss
-  url: https://nationalpost.com/feed/
+  type: python
+  entry: spider:fetch
 
 extract:
   list: $

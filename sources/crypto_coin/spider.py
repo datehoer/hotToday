@@ -3,55 +3,64 @@ import re
 
 from curl_cffi import requests
 
-# Crypto.com 改版后价格表格的价格/市值列在服务端是 <template> 占位, 由客户端再填充,
-# 但页面里内嵌了 react-query 的脱水数据 (window["__RQ_…"].push({...})),
-# 里面就是 limit=100 的币种列表, 含名称、slug、美元价和 24h 涨跌幅。
-SOURCE_URL = "https://crypto.com/us/price?asset_nav=crypto"
+# Crypto.com 价格页改版后不再内嵌 react-query 脱水数据 (window["__RQ_…"] 已经消失),
+# 表格数据由页面前端调用 coin-info-api 的 screener 接口获取, 返回 {"ok": true, "coins": [...]},
+# 每个币种带 name、slug、price_usd、percent_change_24h_native (已是百分数) 和 rank。
+API_URL = (
+    "https://crypto-coin-info-api.crypto.com/api/v2/users/coin_info/"
+    "coin_screeners/most_traded?token_type=regular"
+)
 
-PUSH_HEAD_RE = re.compile(r'window\["__RQ_[^"]*"\]')
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Origin": "https://crypto.com",
+    "Referer": "https://crypto.com/us/price?asset_nav=crypto",
+}
 
-
-def _parse_pushes(html):
-    """把页面里所有 window["__RQ_…"].push(JSON) 的 JSON 解出来。"""
-    decoder = json.JSONDecoder()
-    payloads = []
-    for match in PUSH_HEAD_RE.finditer(html):
-        push_at = html.find(".push(", match.end())
-        if push_at == -1:
-            continue
-        start = push_at + len(".push(")
-        if html[start:start + 1] != "{":
-            continue
-        try:
-            payload, _ = decoder.raw_decode(html, start)
-        except ValueError:
-            continue
-        if isinstance(payload, dict):
-            payloads.append(payload)
-    return payloads
+LIMIT = 100
+NUM_RE = re.compile(r"^-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 
 
-def _find_coins(payloads):
-    """在这些脱水查询里找币种列表 (元素带 usd_price 的那个)。"""
-    for payload in payloads:
-        for query in payload.get("queries") or []:
-            state = query.get("state") or {}
-            data = state.get("data") or {}
-            if not isinstance(data, dict):
-                continue
-            items = data.get("data")
-            if not isinstance(items, list) or not items:
-                continue
-            first = items[0]
-            if isinstance(first, dict) and "usd_price" in first and "slug" in first:
-                return items
+def _looks_like_coin(item):
+    return isinstance(item, dict) and bool(item.get("slug")) and (
+        "price_usd" in item or "price_native" in item or "rank" in item
+    )
+
+
+def _find_coins(payload):
+    """从接口响应里取出币种数组。"""
+    if isinstance(payload, dict):
+        coins = payload.get("coins")
+        if isinstance(coins, list) and (not coins or _looks_like_coin(coins[0])):
+            return coins
+        for value in payload.values():
+            if isinstance(value, list) and value and _looks_like_coin(value[0]):
+                return value
+    if isinstance(payload, list) and payload and _looks_like_coin(payload[0]):
+        return payload
     return []
 
 
+def _to_float(value):
+    """把接口里的数字 / 数字字符串转成 float, 不是数字就返回 None。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str) and NUM_RE.match(value.strip()):
+        return float(value.strip())
+    return None
+
+
 def _format_price(value):
-    if value is None or value == "":
+    price = _to_float(value)
+    if price is None:
         return ""
-    price = float(value)
     if price >= 1:
         return "${:,.2f}".format(price)
     if price >= 0.01:
@@ -62,41 +71,73 @@ def _format_price(value):
 
 
 def _format_change(value):
-    if value is None or value == "":
+    """percent_change_24h_native 已经是百分数 (6.66 表示 +6.66%)。"""
+    change = _to_float(value)
+    if change is None:
         return ""
-    return "{:+.2f}%".format(float(value) * 100)
+    return "{:+.2f}%".format(change)
+
+
+def _price_amount(coin):
+    for key in ("price_usd", "price_native"):
+        value = coin.get(key)
+        amount = value.get("amount") if isinstance(value, dict) else value
+        if amount not in (None, ""):
+            return amount
+    return None
+
+
+def _rank_key(coin):
+    rank = _to_float(coin.get("rank"))
+    if rank is None:
+        return (1, 0.0)
+    return (0, rank)
 
 
 def get_crypto_price():
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        )
-    }
-    response = requests.get(SOURCE_URL, headers=headers, timeout=30, impersonate="chrome")
+    response = requests.get(API_URL, headers=HEADERS, timeout=30, impersonate="chrome")
     if response.status_code != 200:
         raise RuntimeError(
-            "crypto.com price page returned HTTP {} for {}".format(response.status_code, SOURCE_URL)
+            "crypto.com coin screener returned HTTP {} for {}".format(
+                response.status_code, API_URL
+            )
         )
 
-    coins = _find_coins(_parse_pushes(response.text))
+    payload = response.json()
+    if not isinstance(payload, (dict, list)):
+        raise RuntimeError("crypto.com coin screener returned unexpected JSON of " + API_URL)
+
+    coins = _find_coins(payload)
     if not coins:
-        raise RuntimeError("coin list not found in dehydrated react-query data of " + SOURCE_URL)
+        raise RuntimeError("coin list not found in crypto.com coin screener response of " + API_URL)
+
+    coins = [coin for coin in coins if isinstance(coin, dict) and coin.get("slug")]
+    coins.sort(key=_rank_key)
 
     result = []
+    seen = set()
     for coin in coins:
-        name = (coin.get("name") or coin.get("symbol") or "").strip()
         slug = (coin.get("slug") or "").strip()
-        if not name or not slug:
+        name = (coin.get("name") or coin.get("symbol") or "").strip()
+        if not name or not slug or slug in seen:
             continue
-        price = _format_price(coin.get("usd_price"))
+        seen.add(slug)
+        price = _format_price(_price_amount(coin))
+        change = coin.get("percent_change_24h_native")
+        if change in (None, ""):
+            change = coin.get("percent_change_24h")
         result.append({
             "url": "https://crypto.com/us/price/" + slug,
             "title": (name + " " + price).strip(),
-            "hotScore": _format_change(coin.get("usd_price_change_24h")),
+            "hotScore": _format_change(change),
         })
+        if len(result) >= LIMIT:
+            break
 
-    if not result:
-        raise RuntimeError("coin list parsed but no usable rows at " + SOURCE_URL)
+    if len(result) < 50:
+        raise RuntimeError(
+            "crypto.com coin screener parsed only {} usable rows (need 50) from {}".format(
+                len(result), API_URL
+            )
+        )
     return {"data": result}

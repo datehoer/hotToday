@@ -3,7 +3,7 @@ name: 安全内参
 enabled: true
 schedule: hourly
 timeout: 5m
-retries: 0
+retries: 3
 proxy: none
 
 fetch:
