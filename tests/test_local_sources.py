@@ -70,6 +70,20 @@ class FeedTests(unittest.TestCase):
                     {"title": "Wissen & Kultur", "url": f"https://{host}/story", "hotScore": 0},
                 ])
 
+    def test_nationalpost_wordpress_titles_and_failed_requests(self):
+        module = MODULES["nationalpost"]
+        post = {"link": "https://nationalpost.com/story", "title": {"rendered": "A &amp; <b>B</b>"}}
+        with patch.object(module.requests, "get") as get:
+            get.return_value.status_code = 200
+            get.return_value.json.return_value = [None, {}, post, post]
+            self.assertEqual(module.fetch(), [{"title": "A & B", "url": post["link"], "hotScore": 0}])
+            get.return_value.json.return_value = []
+            with self.assertRaises(RuntimeError):
+                module.fetch()
+            get.return_value.status_code = 503
+            with self.assertRaisesRegex(RuntimeError, "503"):
+                module.fetch()
+
     def test_new_rss_manifests_survive_crawler_unwrapping(self):
         for key in KEYS:
             spec = PLUGINS._load(ROOT / "sources" / key, False)
@@ -146,15 +160,19 @@ class RankingTests(unittest.TestCase):
                 self.assertEqual(rows, [{"title": "A & B $10", "url": f"https://{host}/node/123", "hotScore": 1229}])
 
     def test_mydealz_uses_numeric_temperature_and_original_deal_link(self):
-        meta = html_escape.escape(json.dumps({"props": {"thread": {"temperature": 75.14}}}), quote=True)
-        text = f"""<article class="thread"><strong class="thread-title">
-        <a class="js-thread-title" href="https://www.mydealz.de/deals/test-123">Angebot für Bücher</a>
-        </strong><div data-vue3="{meta}"></div></article>"""
+        thread = {"temperature": 75.14, "title": "Angebot für Bücher", "threadId": 123,
+                  "titleSlug": "test", "type": "Deal"}
+        card = {"name": "ThreadMainListItemNormalizer", "props": {"thread": thread}}
+        meta = html_escape.escape(json.dumps(card), quote=True)
+        text = f'<article><div data-vue3="{meta}"></div></article>' * 2
         rows = MODULES["mydealz"].parse_page(text)
         self.assertEqual(rows[0]["hotScore"], 75.14)
         self.assertEqual(rows[0]["title"], "Angebot für Bücher")
-        with self.assertRaisesRegex(ValueError, "numeric temperature"):
-            MODULES["mydealz"].parse_page(text.replace("75.14", "null"))
+        self.assertEqual(rows[0]["url"], "https://www.mydealz.de/deals/test-123")
+        self.assertEqual(len(rows), 1)
+        for invalid in ["null", "true", "&quot;75.14&quot;"]:
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "no community deals"):
+                MODULES["mydealz"].parse_page(text.replace("75.14", invalid))
 
 
 class HeadlineTests(unittest.TestCase):
@@ -173,6 +191,13 @@ class HeadlineTests(unittest.TestCase):
     def test_challenge_or_changed_pages_fail_instead_of_reporting_success(self):
         for key, module in MODULES.items():
             with self.subTest(key=key):
+                if key == "nationalpost":
+                    # The WordPress endpoint returns a JSON list, not an HTML page.
+                    with patch.object(module.requests, "get") as get, self.assertRaises(RuntimeError):
+                        get.return_value.status_code = 200
+                        get.return_value.json.return_value = {"error": "not available"}
+                        module.fetch()
+                    continue
                 parse = getattr(module, "parse_feed", None) or module.parse_page
                 with self.assertRaises(ValueError):
                     parse("<html><body>Temporarily unavailable</body></html>")
