@@ -1,3 +1,5 @@
+import type { CapacitySample } from "@/lib/capacity"
+
 // Read-only rank_store probes. Keep SQL independent of Next so the same queries
 // can be exercised against an isolated PostgreSQL instance or fixtures.
 type Query = <T>(sql: string, args?: unknown[]) => Promise<T[]>
@@ -41,6 +43,7 @@ const tables = [
   "raw_pending",
   "embedding_job",
   "etl_round",
+  "capacity_daily",
 ] as const
 type Table = (typeof tables)[number]
 
@@ -210,5 +213,17 @@ export async function storageReader(query: Query) {
     }
   }
 
-  return { round, status }
+  async function capacity() {
+    return read("capacity_daily", () =>
+      query<CapacitySample>(
+        `select extract(epoch from sampled_at)::float8 as sampled_at,
+                database_bytes, parts, mount_host, mount_path, mount_device,
+                total_bytes, free_bytes
+           from rank_store.capacity_daily
+          order by day_utc desc limit 31`
+      )
+    )
+  }
+
+  return { round, status, capacity }
 }

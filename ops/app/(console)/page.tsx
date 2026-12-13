@@ -90,14 +90,24 @@ export default async function Overview() {
         <PageTitle
           title={t("Overview", "概况")}
           aside={
-            <Link
-              href="/status#storage"
-              prefetch={false}
-              className="flex items-center text-sm text-muted-foreground hover:underline"
-            >
-              {t("Collection storage", "采集存储")}
-              <RiArrowRightSLine className="size-4" />
-            </Link>
+            <div className="flex flex-wrap gap-3 text-sm text-muted-foreground">
+              <Link
+                href="/status#storage"
+                prefetch={false}
+                className="flex items-center hover:underline"
+              >
+                {t("Collection storage", "采集存储")}
+                <RiArrowRightSLine className="size-4" />
+              </Link>
+              <Link
+                href="/status#capacity"
+                prefetch={false}
+                className="flex items-center hover:underline"
+              >
+                {t("Database capacity", "数据库容量")}
+                <RiArrowRightSLine className="size-4" />
+              </Link>
+            </div>
           }
         />
 

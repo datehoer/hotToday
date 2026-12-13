@@ -9,6 +9,7 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 from etl.history import lock_source
+from plugins import empty_board
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_ROWS = 10000
@@ -194,13 +195,15 @@ def _guard_table(cur, source):
 
 
 def compact_day(cur, source, day, *, apply=False):
-    """Separate operator action. Keep the current snapshot and seven full days."""
+    """Keep both latest snapshots (by time and by ID) and seven full days."""
     if day >= datetime.now(timezone.utc).date() - timedelta(days=7):
         raise ValueError("inside retention window")
     lock_source(cur, source)
     target = sql.Identifier("public", source)
     if apply:
-        cur.execute(sql.SQL("LOCK TABLE ONLY {} IN ROW EXCLUSIVE MODE").format(target))
+        # Exclude uncoordinated inserts and updates between coverage checks
+        # and DELETE. If a crawler is already writing, leave the day alone.
+        cur.execute(sql.SQL("LOCK TABLE ONLY {} IN SHARE ROW EXCLUSIVE MODE NOWAIT").format(target))
         cur.execute("SELECT 1 FROM rank_store.raw_day WHERE source=%s AND day_utc=%s FOR SHARE",
                     (source, day))
     archived = read_day(cur, source, day)
@@ -209,21 +212,35 @@ def compact_day(cur, source, day, *, apply=False):
         return 0
     if _merge(archived, live) != archived:
         raise ValueError("unarchived late arrival")
+    cur.execute("SELECT 1 FROM rank_store.raw_pending WHERE source=%s AND day_utc=%s",
+                (source, day))
+    if cur.fetchone():
+        raise ValueError("day is pending reseal")
     ids = [i for i, _, _ in live]
+    # A partial replay may include an archived ID moved to a different day.
+    # Such a row would prevent restore_day from reinstating this day.
+    if len(live) < len(archived):
+        cur.execute(sql.SQL("SELECT count(*) FROM {} WHERE id=ANY(%s)").format(target),
+                    ([row[0] for row in archived],))
+        if cur.fetchone()[0] != len(live):
+            raise ValueError("archived id moved outside selected day")
     if _guard_table(cur, source):
         cur.execute(sql.SQL("SELECT 1 FROM {} WHERE id=ANY(%s) AND embedding IS NOT NULL LIMIT 1")
                     .format(target), (ids,))
         if cur.fetchone():
             raise ValueError("source rows contain embeddings")
     cur.execute(sql.SQL("""
-        SELECT b.source_row_id FROM rank_store.current_board b
+        SELECT b.source_row_id, b.payload, (SELECT max(id) FROM {})
+        FROM rank_store.current_board b
         JOIN (SELECT id,insert_time,data FROM {} ORDER BY insert_time DESC NULLS LAST,id DESC LIMIT 1) r
           ON (r.id,r.insert_time,r.data)=(b.source_row_id,b.captured_at,b.payload)
         WHERE b.source=%s
-    """).format(target), (source,))
+    """).format(target, target), (source,))
     current = cur.fetchone()
-    if not current or current[0] in ids:
-        raise ValueError("latest board is missing, inconsistent or inside selected day")
+    if not current or current[0] in ids or empty_board(source, current[1]):
+        raise ValueError("latest board is missing, empty, inconsistent or inside selected day")
+    if current[2] in ids:
+        raise ValueError("highest source id is inside selected day")
     cur.execute(sql.SQL("""
         SELECT count(*) FROM {} r
         JOIN public.etl_checkpoint k ON k.source=%s AND r.id<=k.last_id

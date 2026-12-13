@@ -8,7 +8,7 @@ import { getBoard, getStorage, getT } from "@/lib/ops"
 import { ARCHIVE_DAYS, FRESH_MINUTES } from "@/lib/storage"
 import { fmtBytes, fmtNum } from "@/lib/utils"
 
-const issues = {
+export const issues = {
   missing: ["Schema not installed or incomplete", "表或字段尚未就绪"],
   denied: ["Read access required", "缺少读取权限"],
   unavailable: ["Temporarily unavailable", "暂时无法查询"],

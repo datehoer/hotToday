@@ -69,6 +69,10 @@ GRANT SELECT (day_utc, attempts) ON rank_store.raw_pending TO hottoday_readonly;
 GRANT SELECT (status, next_attempt_at, lease_until) ON rank_store.embedding_job TO hottoday_readonly;
 ```
 
+## 数据库容量
+
+在“概况”点击“数据库容量”打开 `/status#capacity`。独立的每日采样器默认关闭。用 `python -m etl.capacity` 预览，完成[本地迁移与最小授权](../docs/capacity.md)后再加 `--apply` 写入。7 天和 30 天的日均净变化分别需要连续 8 和 31 条每日记录。只有核对过数据库主机上的挂载点才应指定 `--db-mount`，预测按整盘的实际可用空间变化计算。
+
 ## 运行环境集成
 
 - **配置读取**：在 `hottoday-spider` 容器中运行 `task.py --config`。源文件从 `HOTTODAY_DIR` 读取，源码查看器会遮盖嵌入的凭据。

@@ -69,6 +69,10 @@ GRANT SELECT (day_utc, attempts) ON rank_store.raw_pending TO hottoday_readonly;
 GRANT SELECT (status, next_attempt_at, lease_until) ON rank_store.embedding_job TO hottoday_readonly;
 ```
 
+## Database capacity
+
+Open **Overview → Database capacity** or visit `/status#capacity`. Sampling is off by default. From the project root, preview with `python -m etl.capacity`. Follow the [migration and least-privilege grants](../docs/capacity.md) before scheduling `python -m etl.capacity --apply` once daily. The 7-day and 30-day daily averages require 8 and 31 consecutive samples respectively. Only set `--db-mount` on the database host after verifying its filesystem. Time to full uses the observed change in available space across that filesystem.
+
 ## Runtime integration
 
 - **Configuration:** `task.py --config` runs inside the `hottoday-spider` container. Source files are read from `HOTTODAY_DIR`, with embedded credentials masked in the source viewer.

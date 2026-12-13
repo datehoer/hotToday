@@ -311,6 +311,42 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(raw_day.read_day(self.cur, SOURCE, DAY)), 2)
         self.assertEqual(self.value("SELECT count(*) FROM rank_store.raw_pending"), 1)
 
+    def test_utc_rollover_drains_103_sources_and_reopens_only_the_late_day(self):
+        """Exercise a production-sized rollover with the actual scheduler batch size."""
+        today = self.value("SELECT (now() AT TIME ZONE 'UTC')::date")
+        previous = today - timedelta(days=1)
+        midnight, _ = raw_day._bounds(today)
+        names = [f"rollover_{i:03d}" for i in range(103)]
+        for name in names:
+            self.cur.execute(task.TABLE_SQL.format(name))
+            self.cur.execute(sql.SQL("""
+                INSERT INTO {} (data,insert_time)
+                SELECT jsonb_build_object('slot',i), %s + i*3600
+                FROM generate_series(-24,0) i
+            """).format(sql.Identifier(name)), (midnight,))
+            self.cur.execute("INSERT INTO rank_store.raw_pending (source,day_utc) "
+                             "VALUES (%s,%s),(%s,%s)", (name, previous, name, today))
+        self.conn.commit()
+        for expected in [12] * 8 + [7, 0]:
+            self.assertEqual(raw_day.seal_pending(self.conn), (expected, 0))
+        self.assertEqual(self.value("SELECT count(*) FROM rank_store.raw_pending"), 103)
+        self.assertEqual(self.value("SELECT sum(row_count) FROM rank_store.raw_day "
+                                    "WHERE verified_at IS NOT NULL"), 103 * 24)
+        for name in names:
+            self.assertEqual(raw_day.read_day(self.cur, name, previous),
+                             raw_day._live(self.cur, name, previous))
+        self.cur.execute("INSERT INTO rollover_000(data,insert_time) "
+                         "VALUES ('[1]'::jsonb,%s)", (midnight - 1,))
+        self.cur.execute("INSERT INTO rank_store.raw_pending (source,day_utc) "
+                         "VALUES (%s,%s)", (names[0], previous))
+        self.conn.commit()
+        self.assertEqual(raw_day.seal_pending(self.conn), (1, 0))
+        self.assertEqual(raw_day._load(self.cur, names[0], previous),
+                         (2, raw_day._live(self.cur, names[0], previous)))
+        self.assertEqual(self.value("SELECT count(*) FROM rank_store.raw_day "
+                                    "WHERE revision=1 AND row_count=24"), 102)
+        self.assertEqual(self.value("SELECT count(*) FROM rollover_000"), 26)
+
     def test_mutation_between_etl_and_first_seal_refuses_compaction(self):
         self.save()
         self.save(int(time.time()))
