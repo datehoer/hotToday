@@ -4,7 +4,7 @@
 
 按小时采集热榜、新闻和社区话题，支持来源插件、PostgreSQL 数据处理链路和运维后台。可以查看抓取失败的原因，让 AI 助手调查某个来源，并在审核通过沙箱测试的补丁后再应用。
 
-[在线热榜](https://www.hotday.uk/) · [前端与 API](https://github.com/datehoer/hot-rank-web) · [后台部署](ops/README.zh-CN.md)
+[在线热榜](https://www.hotday.uk/) · [前端与 API](https://github.com/datehoer/hot-rank-web) · [后台部署](ops/README.zh-CN.md) · [榜单存储、验证和回退](docs/rank-storage.md) · [向量队列与索引](docs/embedding-queue.md)
 
 ## 主要功能
 

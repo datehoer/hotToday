@@ -11,6 +11,7 @@ import { cache } from "react"
 
 import { requireUser } from "@/lib/auth"
 import { isLang, LANG_COOKIE, T } from "@/lib/i18n"
+import { storageReader } from "@/lib/storage"
 
 pg.types.setTypeParser(pg.types.builtins.INT8, Number)
 const pool = new pg.Pool({ max: 4 })
@@ -54,6 +55,24 @@ async function query<T>(sql: string, args: unknown[] = []) {
   await requireUser()
   return (await pool.query(sql, args)).rows as T[]
 }
+
+// Isolate storage probes from the shared pool so migration locks cannot
+// exhaust the four connections needed by the rest of the console.
+const storagePool = new pg.Pool({
+  max: 2,
+  connectionTimeoutMillis: 2000,
+  statement_timeout: 1500,
+  options: "-c default_transaction_read_only=on",
+})
+
+export const getStorage = cache(async () => {
+  // Check the session outside the probes' database error handling.
+  await connection()
+  await requireUser()
+  return storageReader(async <T>(sql: string, args?: unknown[]) => {
+    return (await storagePool.query(sql, args)).rows as T[]
+  })
+})
 
 /** The visitor's language as a translator (lib/i18n.ts): the "lang" cookie, English by default. */
 export const getT = cache(async () => {

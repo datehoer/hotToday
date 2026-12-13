@@ -47,6 +47,28 @@ pnpm dev --hostname 127.0.0.1
 
 后台读取爬虫写入的 `ops.round`、`ops.run`，以及来源快照、`hot_topic`、修复和对话记录。使用看板前，先让爬虫连接自己的数据库运行并产生记录。
 
+## 采集存储
+
+在“概况”点击“采集存储”进入状态页。覆盖率以最近一轮已结束且有运行记录的启用源为准。展开数字可查看哪些源缺少榜单、超过 90 分钟没有更新、采集时间在未来、没有历史入库记录或入库进度落后。进度落后表示历史已处理的源表行号小于最新榜单的行号。迟到的快照可能让进度前移，同时保留原有最新榜单。
+
+压缩日包统计最近 30 个完整 UTC 日。间隔按所有来源中最新的归档日期与 UTC 昨天的差值计算。设置保留期后，存在间隔可能是正常的。校验数依据已存的 SHA-256 和校验时间。刷新页面不会下载或解压原文。待封存数按来源和已结束的 UTC 日期统计，包含 30 天以前的待办，排除尚未结束的 UTC 当天。曾经失败且尚未封存的日包计入待重试，包括仍在等待下次执行的任务。
+
+向量队列排除已完成和跳过的任务。“已可执行”合计已到执行时间的待生成和待重试任务，“超时未释放”是处理中的一部分。
+
+“处理标题”统计新增和更新的合计次数。爬虫写入对应的 `rank_store.etl_round` 后，概况和轮次详情会分别显示新增标题、更新标题、快照数和清洗失败的源数。旧轮次沿用原有合计。
+
+把下面的角色替换为自己的只读账号，只对已安装的表执行授权。缺表、迁移未完成或权限不足仅影响对应统计。监控无需读取榜单内容、压缩原文、任务输入和凭据。
+
+```sql
+GRANT USAGE ON SCHEMA rank_store TO hottoday_readonly;
+GRANT SELECT (source, source_row_id, captured_at) ON rank_store.current_board TO hottoday_readonly;
+GRANT SELECT (source, source_row_id, captured_at) ON rank_store.history_cursor TO hottoday_readonly;
+GRANT SELECT (round_at, inserted_titles, updated_titles, captures, failed_sources) ON rank_store.etl_round TO hottoday_readonly;
+GRANT SELECT (day_utc, row_count, raw_bytes, compressed_bytes, checksum, verified_at) ON rank_store.raw_day TO hottoday_readonly;
+GRANT SELECT (day_utc, attempts) ON rank_store.raw_pending TO hottoday_readonly;
+GRANT SELECT (status, next_attempt_at, lease_until) ON rank_store.embedding_job TO hottoday_readonly;
+```
+
 ## 运行环境集成
 
 - **配置读取**：在 `hottoday-spider` 容器中运行 `task.py --config`。源文件从 `HOTTODAY_DIR` 读取，源码查看器会遮盖嵌入的凭据。
@@ -77,6 +99,7 @@ pnpm start --hostname 127.0.0.1 --port 3210
 
 ```bash
 pnpm test:auth
+pnpm test:storage
 pnpm typecheck
 pnpm lint
 ```

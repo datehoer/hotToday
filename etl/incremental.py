@@ -5,9 +5,8 @@
 设计要点:
 - checkpoint 表 (etl_checkpoint) 记录每张源表已处理到的最大 id, 逐表维护
 - 每批 500 行一个事务: 提取 -> upsert hot_topic -> 更新 checkpoint, 原子提交
-- 幂等: ON CONFLICT 时 last_seen 取 GREATEST, 且仅当 EXCLUDED.last_seen 更新时才累加
-  seen_count, 因此重复处理同一批(崩溃重跑)不会重复计数
-- 快速跳过: max(id) == last_id 的表直接跳过, 不做任何读
+- HOT_WRITE_HISTORY=1 时按快照登记上榜历史和计数，和 checkpoint 在同一事务提交
+- 默认保留原清洗路径，不依赖 rank_store
 
 用法:
     python etl/incremental.py              # 处理全部源表
@@ -19,11 +18,13 @@ import sys
 import time
 
 import psycopg2
+from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from config import PG_HOST, PG_PORT, PG_DB, PG_USER, PG_PASSWORD  # noqa: E402
 from plugins import extract_items  # noqa: E402
+from etl.history import Metrics, lock_source, write_batch  # noqa: E402
 
 BATCH = 500
 EXCLUDE = {'hot_topic', 'hot_topic_detail', 'etl_checkpoint', 'agent_block_log'}  # agent_block_log 是 hot-rank-web 的表
@@ -55,8 +56,13 @@ CHECKPOINT_SQL = """
 def get_sources(cur, only=None):
     if only:
         return [only]
-    cur.execute("SELECT tablename FROM pg_tables WHERE schemaname='public' "
-                "ORDER BY tablename")
+    cur.execute("""
+        SELECT table_name FROM information_schema.columns WHERE table_schema='public'
+            AND table_name IN (SELECT tablename FROM pg_tables WHERE schemaname='public')
+            AND column_name IN ('id','data','insert_time')
+            AND table_name ~ '^[a-z0-9_]+$'
+        GROUP BY table_name HAVING count(*)=3 ORDER BY table_name
+    """)
     return [r[0] for r in cur.fetchall() if r[0] not in EXCLUDE]
 
 
@@ -92,42 +98,45 @@ def process_batch(conn, cur, table, rows):
     return len(vals)
 
 
-def process_table(conn, table, last_id):
-    """处理一张表, 返回 (new_unique, items, max_id)"""
-    cur = conn.cursor()
-    try:
-        cur.execute(f'SELECT max(id) FROM "{table}"')
-        max_id = cur.fetchone()[0]
-        if max_id is None or max_id <= last_id:
-            return 0, 0, last_id
-
-        new_unique = items = 0
-        cursor_id = last_id
-        while True:
-            cur.execute(
-                f'SELECT id, data, insert_time FROM "{table}" '
-                f'WHERE id > %s ORDER BY id LIMIT {BATCH}',
-                (cursor_id,))
+def process_table(conn, table, last_id, *, history=False, metrics=None):
+    """Return upsert inputs, snapshot count and last processed raw id."""
+    target = sql.Identifier("public", table)
+    processed = items = 0
+    cursor_id = last_id
+    while True:
+        with conn, conn.cursor() as cur:
+            # Both modes coordinate during a rolling switch. An overlapping
+            # worker may already have committed since get_checkpoints().
+            lock_source(cur, table)
+            cur.execute("SELECT last_id FROM public.etl_checkpoint WHERE source=%s", (table,))
+            cursor_id = (cur.fetchone() or (0,))[0]
+            digest = sql.SQL(",sha256(convert_to(data::text,'UTF8'))" if history else "")
+            cur.execute(sql.SQL("SELECT id, data, insert_time{} FROM {} "
+                                "WHERE id > %s ORDER BY id LIMIT %s").format(digest, target),
+                        (cursor_id, BATCH))
             rows = cur.fetchall()
             if not rows:
                 break
-            n = process_batch(conn, cur, table, rows)
-            new_unique += n
-            items += len(rows)
+            if history:
+                batch = write_batch(cur, table, rows)
+                n = batch.inserted + batch.updated
+            else:
+                n = process_batch(conn, cur, table, rows)
             cursor_id = rows[-1][0]
-            # 每批一个事务: upsert + checkpoint 原子提交
-            cur.execute(CHECKPOINT_SQL,
-                        (table, cursor_id, int(time.time()), n, len(rows)))
-            conn.commit()
-        return new_unique, items, cursor_id
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        cur.close()
+            cur.execute(CHECKPOINT_SQL, (table, cursor_id, int(time.time()), n, len(rows)))
+        # Only count committed work. A later failed batch is independently retryable.
+        processed += n
+        items += len(rows)
+        if history and metrics is not None:
+            metrics.add(batch)
+        if len(rows) < BATCH:
+            break
+    return processed, items, cursor_id
 
 
-def run_incremental(only=None):
+def run_incremental(only=None, *, metrics=None):
+    history = os.getenv("HOT_WRITE_HISTORY") == "1"
+    metrics = metrics or Metrics()
     conn = psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB,
                             user=PG_USER, password=PG_PASSWORD)
     conn.autocommit = False
@@ -141,8 +150,10 @@ def run_incremental(only=None):
         last_id = checkpoints.get(table, 0)
         st = time.monotonic()
         try:
-            new_unique, items, cursor_id = process_table(conn, table, last_id)
+            new_unique, items, cursor_id = process_table(
+                conn, table, last_id, history=history, metrics=metrics)
         except Exception as exc:
+            metrics.failed_sources += 1
             print(f'{table:22s} ERROR: {exc}', flush=True)
             continue
         if items == 0:
@@ -152,12 +163,12 @@ def run_incremental(only=None):
             continue
         total_new += new_unique
         total_items += items
-        print(f'{table:22s} 新行{items:4d} 新title{new_unique:5d} '
+        print(f'{table:22s} 新行{items:4d} 处理标题{new_unique:5d} '
               f'last_id {last_id}->{cursor_id} ({time.monotonic()-st:.1f}s)', flush=True)
     conn.close()
     print(f'\n完成: 表{len(sources)} (跳过{skipped}) 源行{total_items:,} '
-          f'新增唯一title{total_new:,} 耗时{time.monotonic()-t0:.0f}s', flush=True)
-    return total_new
+          f'处理标题{total_new:,} 耗时{time.monotonic()-t0:.0f}s', flush=True)
+    return metrics.inserted + metrics.updated if history else total_new
 
 
 if __name__ == '__main__':

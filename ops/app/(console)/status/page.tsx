@@ -22,6 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { StorageStatus } from "@/components/storage-status"
 import { count, type Translate } from "@/lib/i18n"
 import {
   getPgStatus,
@@ -87,6 +88,7 @@ export default async function Status() {
       <AutoRefresh seconds={30} />
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle title={t("Status", "状态")} />
+        <StorageStatus />
 
         <div className="grid gap-3 sm:grid-cols-3 md:gap-4">
           <Stat

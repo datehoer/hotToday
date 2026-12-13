@@ -47,6 +47,28 @@ pnpm dev --hostname 127.0.0.1
 
 The console reads `ops.round` and `ops.run` written by the crawler, source snapshot tables, `hot_topic`, and repair/chat records. Run the crawler against your database to populate them before using the dashboard.
 
+## Collection storage
+
+From **Overview**, open **Collection storage** on the Status page. Coverage uses enabled sources recorded in the latest completed round. Expand the counts to inspect missing boards, stale boards (older than 90 minutes), boards with future timestamps and sources with missing or lagging history. A cursor trails a board when its source row ID is smaller. Late captures can advance the cursor without replacing the board.
+
+Daily archive totals cover the last 30 complete UTC days. The gap compares the newest archived date across sources with yesterday in UTC. A retention window can leave an intentional gap. Verification counts use the stored SHA-256 and verification timestamp. Refreshing the page never downloads or decompresses blocks. The archive backlog counts each source and completed UTC date still awaiting publication, including dates older than 30 days. Jobs with a previous failure count toward retries even during backoff. Today's open UTC date is excluded.
+
+Embedding queue counts exclude completed and skipped jobs. Ready jobs include pending and retry jobs due now, and expired leases are a subset of running jobs.
+
+**Titles processed** counts upserts, including updates. Overview and round details show inserts, updates, captured snapshots and cleaning failures separately when the crawler records a matching `rank_store.etl_round`. The console keeps the existing totals for older rounds.
+
+Apply the following grants only for installed tables, substituting your read-only role. Missing tables, incomplete migrations and insufficient access affect only the related metrics. No board contents, compressed data, job inputs or credentials are needed.
+
+```sql
+GRANT USAGE ON SCHEMA rank_store TO hottoday_readonly;
+GRANT SELECT (source, source_row_id, captured_at) ON rank_store.current_board TO hottoday_readonly;
+GRANT SELECT (source, source_row_id, captured_at) ON rank_store.history_cursor TO hottoday_readonly;
+GRANT SELECT (round_at, inserted_titles, updated_titles, captures, failed_sources) ON rank_store.etl_round TO hottoday_readonly;
+GRANT SELECT (day_utc, row_count, raw_bytes, compressed_bytes, checksum, verified_at) ON rank_store.raw_day TO hottoday_readonly;
+GRANT SELECT (day_utc, attempts) ON rank_store.raw_pending TO hottoday_readonly;
+GRANT SELECT (status, next_attempt_at, lease_until) ON rank_store.embedding_job TO hottoday_readonly;
+```
+
 ## Runtime integration
 
 - **Configuration:** `task.py --config` runs inside the `hottoday-spider` container. Source files are read from `HOTTODAY_DIR`, with embedded credentials masked in the source viewer.
@@ -77,6 +99,7 @@ Point your process manager or `hottoday-ops` systemd service at this directory a
 
 ```bash
 pnpm test:auth
+pnpm test:storage
 pnpm typecheck
 pnpm lint
 ```

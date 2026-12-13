@@ -19,6 +19,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { count, type Translate } from "@/lib/i18n"
 import {
   fixed,
+  getStorage,
   getT,
   OPEN_REPAIR,
   phase,
@@ -476,6 +477,8 @@ export async function RoundStats({
   linked?: boolean
 }) {
   const t = await getT()
+  const metrics = await (await getStorage()).round(round.started_at)
+  const etl = "data" in metrics ? metrics.data : null
   const n = tally(runs)
   const at = linked ? `/runs/${round.started_at}` : undefined
   const diff = prevOk == null ? 0 : Math.abs(n.ok - prevOk)
@@ -513,7 +516,28 @@ export async function RoundStats({
         )}
       />
       <Stat
-        label={t("New titles", "新增标题")}
+        label={t("Titles processed", "处理标题")}
+        note={
+          etl ? (
+            <>
+              {t(
+                `${fmtNum(etl.inserted_titles)} new · ${fmtNum(etl.updated_titles)} updated`,
+                `新增 ${fmtNum(etl.inserted_titles)} · 更新 ${fmtNum(etl.updated_titles)}`
+              )}
+              <br />
+              <span
+                className={etl.failed_sources ? "text-destructive" : undefined}
+              >
+                {t(
+                  `${count(etl.captures, "snapshot")} · ${count(etl.failed_sources, "source")} failed in ETL`,
+                  `${fmtNum(etl.captures)} 份快照 · ${fmtNum(etl.failed_sources)} 个源清洗失败`
+                )}
+              </span>
+            </>
+          ) : (
+            t("Includes updates", "含已有标题更新")
+          )
+        }
         value={fmtNum(round.new_titles)}
         unit={t("", "条")}
         href={at}

@@ -55,6 +55,7 @@ import yaml
 from curl_cffi import requests
 from loguru import logger
 from psycopg2.extras import Json
+from psycopg2 import sql
 
 import plugins
 from plugins import redact
@@ -500,8 +501,20 @@ def is_bad(run, normal):
 
 def last_success(cur, key):
     """源表最新一行 (hot-rank-web 读的就是它): (insert_time, data), 没有就是 (None, None)"""
+    if os.getenv("HOT_WRITE_CURRENT") == "1":
+        try:
+            cur.execute("SELECT captured_at, payload FROM rank_store.current_board "
+                        "WHERE source=%s AND captured_at >= %s", (key, int(time.time()) - 5400))
+            board = cur.fetchone()
+            if board:
+                return board[0], board[1]
+        except psycopg2.Error:
+            # repair.connect uses autocommit, so a failed optional read is isolated.
+            pass
     try:
-        cur.execute(f'SELECT insert_time, data FROM "{key}" ORDER BY insert_time DESC NULLS LAST LIMIT 1')
+        cur.execute(sql.SQL("SELECT insert_time, data FROM {} "
+                            "ORDER BY insert_time DESC NULLS LAST, id DESC LIMIT 1")
+                    .format(sql.Identifier("public", key)))
         row = cur.fetchone()
     except psycopg2.Error:
         return None, None

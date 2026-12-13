@@ -9,6 +9,7 @@
     "start": "next start",
     "lint": "eslint",
     "test:auth": "node --experimental-strip-types --test tests/auth-captcha.test.mjs tests/captcha-image.test.mjs",
+    "test:storage": "node --experimental-strip-types --test tests/storage.test.mjs",
     "format": "prettier --write \"**/*.{ts,tsx}\"",
     "typecheck": "tsc --noEmit"
   },

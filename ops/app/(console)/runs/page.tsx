@@ -68,7 +68,7 @@ export default async function Runs({
                   {t("Embed", "向量化")}
                 </TableHead>
                 <TableHead className="hidden md:table-cell">
-                  {t("New titles", "新增标题")}
+                  {t("Titles processed", "处理标题")}
                 </TableHead>
                 <TableHead className="hidden pr-4 sm:table-cell sm:pr-6">
                   {t("Took", "用时")}

@@ -4,7 +4,7 @@
 
 An hourly crawler for trending topics, news and community discussions, with source plugins, a PostgreSQL data pipeline and an operations console. Inspect failed runs, ask an AI agent to investigate a source, and review a tested patch before applying it.
 
-[Live rankings](https://www.hotday.uk/) · [Frontend & API](https://github.com/datehoer/hot-rank-web) · [Console setup](ops/README.md)
+[Live rankings](https://www.hotday.uk/) · [Frontend & API](https://github.com/datehoer/hot-rank-web) · [Console setup](ops/README.md) · [Board storage and rollback (zh-CN)](docs/rank-storage.md) · [Embedding jobs and indexes (zh-CN)](docs/embedding-queue.md)
 
 ## What it does
 

@@ -36,6 +36,7 @@ import time
 from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 from xml.etree import ElementTree
@@ -465,20 +466,6 @@ def _value(terms, item):
     return value
 
 
-def _items(data, path):
-    if path == "$":
-        return data if isinstance(data, list) else []
-    if path.startswith("$[*]."):
-        out = []
-        for elem in data if isinstance(data, list) else []:
-            value = _resolve(elem, path[5:])
-            if isinstance(value, list):
-                out.extend(value)
-        return out
-    value = _resolve(data, path)
-    return value if isinstance(value, list) else []
-
-
 def _generic_extract(data):
     """通用兜底: 递归找 title/name/word 类字段 + 同对象里的 url"""
     items = []
@@ -512,30 +499,76 @@ def extract_items(source, data):
     return extract_with(_extracts().get(source), data)
 
 
-def extract_with(spec, data):
-    """同上, 直接给编译好的 extract (修复时试改过的 source.yaml 用)"""
-    items = []
+class RankedItem(NamedTuple):
+    board_no: int
+    board_name: str | None
+    position: int | None
+    rank: int | None
+    title: str
+    url: str | None
+    heat: str | None
+
+
+def _boards(data, path):
+    if path.startswith("$[*]."):
+        for index, elem in enumerate(data if isinstance(data, list) else []):
+            rows = _resolve(elem, path[5:])
+            if isinstance(rows, list):
+                name = (elem.get("name") or elem.get("title")) if isinstance(elem, dict) else None
+                yield index, name if isinstance(name, str) else None, rows
+    else:
+        rows = data if path == "$" else _resolve(data, path)
+        if isinstance(rows, list):
+            yield 0, None, rows
+
+
+def empty_board(source, data):
+    """A named container with no entries in any configured sub-board is empty."""
+    if not data:
+        return True
+    spec = _extracts().get(source)
+    if spec and spec["list"].startswith("$[*]."):
+        return not any(rows for _, _, rows in _boards(data, spec["list"]))
+    return False
+
+
+def extract_ranked(spec, data):
+    """Preserve every position, including duplicates across different sub-boards."""
+    out = []
     if spec:
         fields = spec["fields"]
-        for item in _items(data, spec["list"]):
-            title = _value(fields["title"], item)
-            if not title:
-                continue
-            title = re.sub(r'\s+', ' ', html.unescape(str(title)).strip())
-            if len(title) < 2 or len(title) > 500:
-                continue
-            items.append((title, _value(fields.get("url", []), item), _value(fields.get("heat", []), item)))
-        if not items and spec["generic_fallback"]:
-            items = _generic_extract(data)
-    else:
-        items = _generic_extract(data)
+        for board_no, name, rows in _boards(data, spec["list"]):
+            for position, item in enumerate(rows, 1):
+                title = _value(fields["title"], item)
+                if not title:
+                    continue
+                title = re.sub(r'\s+', ' ', html.unescape(str(title)).strip())
+                if not 2 <= len(title) <= 500:
+                    continue
+                url = _value(fields.get("url", []), item)
+                heat = _value(fields.get("heat", []), item)
+                # An explicit original rank is distinct from the position in the
+                # fetched array. Never infer it from the cleaned title sequence.
+                rank = str(item.get("rank")) if isinstance(item, dict) else ""
+                rank = int(rank) if re.fullmatch(r"[1-9][0-9]{0,8}", rank) else None
+                out.append(RankedItem(board_no, name, position, rank, title,
+                                      url if isinstance(url, str) else None,
+                                      str(heat) if heat is not None else None))
+        if out or not spec["generic_fallback"]:
+            return out
+    return [RankedItem(0, None, None, None, title, url, heat)
+            for title, url, heat in _generic_extract(data) if title]
 
-    # 去重保序 + 过滤空
+
+def ranked_items(source, data):
+    return extract_ranked(_extracts().get(source), data)
+
+
+def extract_with(spec, data):
+    """清洗与修复保留原有接口，同一份快照按标题取第一次出现。"""
     seen, out = set(), []
-    for title, url, heat in items:
-        if not title or title in seen:
-            continue
-        seen.add(title)
-        out.append((title, url if isinstance(url, str) else None,
-                    str(heat) if heat is not None else None))
+    for item in extract_ranked(spec, data):
+        if item.title not in seen:
+            seen.add(item.title)
+            out.append((item.title, item.url, item.heat))
     return out

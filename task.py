@@ -8,6 +8,7 @@
     python task.py --config                            打印当前生效的配置 (JSON, 运维页的配置页读它)
 """
 import argparse
+from contextlib import closing
 import glob
 import json
 import os
@@ -18,6 +19,8 @@ import psycopg2
 from loguru import logger
 
 import plugins
+from etl.current_board import save_snapshot
+from etl.history import Metrics
 from plugins import redact
 from config import PG_HOST, PG_DB, PG_PORT, PG_USER, PG_PASSWORD
 
@@ -118,7 +121,7 @@ def crawl(cur, spec):
     if isinstance(data, dict) and "data" in data:
         data = data["data"]
     # 空结果同样视为失败，避免把 {"data": []} 当作成功写入
-    if not data:
+    if plugins.empty_board(table, data):
         logger.error(f"{table} data is empty, skip insert")
         return "empty", 0, None
     try:
@@ -128,8 +131,9 @@ def crawl(cur, spec):
     if cur:
         try:
             cur.execute(TABLE_SQL.format(table))
-            cur.execute(f'INSERT INTO "{table}" (data, insert_time) VALUES (%s, %s)',
-                        (json.dumps(data), int(time.time())))
+            save_snapshot(cur, table, json.dumps(data), int(time.time()),
+                          mirror=os.getenv("HOT_WRITE_CURRENT") == "1",
+                          ordered=os.getenv("HOT_WRITE_HISTORY") == "1")
         except Exception as err:
             logger.exception(f"Error inserting into {table}: {err}")
             return "error", items, redact(f"insert: {err}")
@@ -148,6 +152,7 @@ def run_round():
     open_log_file()
     run_start = time.monotonic()
     logger.info("task.py start")
+    history = os.getenv("HOT_WRITE_HISTORY") == "1"
     specs, bad = plugins.load_sources()
     enabled = [s for s in specs if s["enabled"]]
     logger.info(f"{len(specs) + len(bad)} 个源: {len(enabled)} 个启用, "
@@ -164,6 +169,8 @@ def run_round():
     # 每个源单独提交: 一个源写库失败不会连累后面的源, 运维页也能看到本轮进度
     conn.autocommit = True
     cur = conn.cursor()
+    if history or os.getenv("HOT_WRITE_CURRENT") == "1":
+        cur.execute("SET lock_timeout='3s'")
     round_at = int(time.time())
     record(cur, OPS_SCHEMA)
     record(cur, "DELETE FROM ops.round WHERE started_at < %s", (round_at - OPS_KEEP_DAYS * 86400,))
@@ -189,6 +196,11 @@ def run_round():
             record(cur, RUN_SQL, (round_at, table, spec["name"], status, items, ms, error, int(time.time())))
     except Exception as error:
         logger.exception(f"some error happen: {error}")
+    if history:
+        record(cur, """INSERT INTO rank_store.crawl_failure (source,round_at,status)
+                       SELECT source,round_at,status FROM ops.run
+                       WHERE round_at=%s AND status IN ('empty','error') ON CONFLICT DO NOTHING""",
+               (round_at,))
     record(cur, "UPDATE ops.round SET crawl_ms = %s WHERE started_at = %s",
            (int((time.monotonic() - run_start) * 1000), round_at))
 
@@ -198,13 +210,35 @@ def run_round():
     new_titles = None
     try:
         from etl.incremental import run_incremental
-        new_titles = run_incremental()
-        logger.info(f"ETL done in {time.monotonic() - etl_start:.2f}s, new titles: {new_titles}")
+        metrics = Metrics()
+        new_titles = run_incremental(metrics=metrics)
+        if metrics.failed_sources:
+            errors.append(f"清洗失败来源 {metrics.failed_sources}")
+        if history:
+            record(cur, """INSERT INTO rank_store.etl_round
+                (round_at,inserted_titles,updated_titles,captures,failed_sources)
+                VALUES (%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING""",
+                   (round_at, metrics.inserted, metrics.updated, metrics.captures, metrics.failed_sources))
+        logger.info(f"ETL done in {time.monotonic() - etl_start:.2f}s, processed titles: {new_titles}")
     except Exception as e:
         logger.exception(f"ETL error: {e}")
         errors.append(f"清洗: {redact(e)}")
     record(cur, "UPDATE ops.round SET etl_ms = %s, new_titles = %s WHERE started_at = %s",
            (int((time.monotonic() - etl_start) * 1000), new_titles, round_at))
+
+    # 日包采用独立连接和短事务。任何错误都不影响采集、清洗或向量任务。
+    if history and os.getenv("HOT_SEAL_RAW") == "1":
+        try:
+            from etl.raw_day import seal_pending
+            with closing(psycopg2.connect(
+                    host=PG_HOST, port=PG_PORT, dbname=PG_DB, user=PG_USER,
+                    password=PG_PASSWORD, connect_timeout=PG_CONNECT_TIMEOUT)) as archive_conn:
+                sealed, pending_failures = seal_pending(archive_conn)
+            logger.info(f"封存 {sealed} 个日包，待重试 {pending_failures} 个")
+            if pending_failures:
+                errors.append(f"日包封存失败 {pending_failures}")
+        except Exception as e:
+            errors.append(f"日包封存异常 {type(e).__name__}")
 
     # 新增 title 向量化 (无条件跑: 幂等只处理 embedding IS NULL, 残留失败自动补)
     emb_start = time.monotonic()

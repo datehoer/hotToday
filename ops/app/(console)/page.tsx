@@ -87,7 +87,19 @@ export default async function Overview() {
       />
       {running && <AutoRefresh seconds={15} />}
       <div className="flex flex-col gap-5 p-4 md:p-6">
-        <PageTitle title={t("Overview", "概况")} />
+        <PageTitle
+          title={t("Overview", "概况")}
+          aside={
+            <Link
+              href="/status#storage"
+              prefetch={false}
+              className="flex items-center text-sm text-muted-foreground hover:underline"
+            >
+              {t("Collection storage", "采集存储")}
+              <RiArrowRightSLine className="size-4" />
+            </Link>
+          }
+        />
 
         {running && (
           <Card size="sm">
@@ -285,11 +297,13 @@ export default async function Overview() {
         <div className="grid gap-4 lg:grid-cols-2">
           <Card>
             <CardHeader>
-              <CardTitle>{t("New titles per round", "每轮新增标题")}</CardTitle>
+              <CardTitle>
+                {t("Titles processed per round", "每轮处理标题")}
+              </CardTitle>
             </CardHeader>
             <CardContent>
               <RoundBars
-                label={t("New titles", "新增标题")}
+                label={t("Titles processed", "处理标题")}
                 fade
                 data={rounds.map((r) => ({
                   key: String(r.started_at),
