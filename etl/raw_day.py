@@ -8,6 +8,7 @@ import zstandard as zstd
 from psycopg2 import sql
 from psycopg2.extras import execute_values
 
+from etl import primary
 from etl.history import lock_source
 from plugins import empty_board
 
@@ -100,6 +101,84 @@ def _live(cur, source, day, *, for_update=False):
     return rows
 
 
+def _staged(cur, source, day, *, for_update=False):
+    start, end = _bounds(day)
+    args = (source, start, end)
+    cur.execute("""
+        SELECT count(*),coalesce(sum(octet_length(payload::text)),0)
+        FROM rank_store.board_inbox WHERE source=%s AND captured_at>=%s AND captured_at<%s
+    """, args)
+    count, size = cur.fetchone()
+    if count > MAX_ROWS or size > MAX_BYTES:
+        raise ValueError("oversized inbox day")
+    cur.execute("""
+        SELECT source_row_id,captured_at,payload::text FROM rank_store.board_inbox
+        WHERE source=%s AND captured_at>=%s AND captured_at<%s
+        ORDER BY captured_at,source_row_id LIMIT %s
+    """ + (" FOR UPDATE" if for_update else ""), args + (MAX_ROWS + 1,))
+    rows = cur.fetchall()
+    if len(rows) > MAX_ROWS:
+        raise ValueError("oversized inbox day")
+    return rows
+
+
+def _active_source(cur, source):
+    cur.execute("SELECT to_regclass('rank_store.primary_source')")
+    if not cur.fetchone()[0]:
+        return None
+    cur.execute("SELECT last_legacy_at FROM rank_store.primary_source WHERE source=%s AND active",
+                (source,))
+    return cur.fetchone()
+
+
+def _check_history(cur, source, ids, target, params=()):
+    cur.execute(sql.SQL("""
+        SELECT count(*) FROM {} r
+        JOIN public.etl_checkpoint k ON k.source=%s AND r.id<=k.last_id
+        JOIN rank_store.capture c ON c.source=k.source AND c.source_row_id=r.id
+                                  AND c.captured_at=r.insert_time
+                                  AND c.payload_sha256=sha256(convert_to(r.data::text,'UTF8'))
+        WHERE r.id=ANY(%s) AND c.item_count>0 AND c.item_count=(
+            SELECT sum(cardinality(h.topic_ids)) FROM rank_store.board_history h
+            WHERE h.capture_id=c.id)
+          AND NOT EXISTS (
+            SELECT 1 FROM rank_store.board_history h
+            CROSS JOIN LATERAL unnest(h.topic_ids,h.url_ids) AS item(topic_id,url_id)
+            LEFT JOIN public.hot_topic t ON t.id=item.topic_id AND t.source=c.source
+            LEFT JOIN rank_store.url_dict u ON u.id=item.url_id
+            WHERE h.capture_id=c.id
+              AND (t.id IS NULL OR (item.url_id IS NOT NULL AND u.id IS NULL)))
+    """).format(target), params + (source, ids))
+    if cur.fetchone()[0] != len(ids):
+        raise ValueError("incomplete ETL or history coverage")
+
+
+def _release_staged(cur, source, staged):
+    """Only called with locked rows after complete, verified archive readback."""
+    if not staged:
+        return
+    # Keep the newest raw success independently of current_board. The caller
+    # may need it even after several failed or empty days for this source.
+    cur.execute("""
+        SELECT source_row_id,payload FROM rank_store.board_inbox WHERE source=%s
+        ORDER BY captured_at DESC,source_row_id DESC LIMIT 1
+    """, (source,))
+    latest = cur.fetchone()
+    if not latest or empty_board(source, latest[1]):
+        raise ValueError("no valid inbox fallback")
+    ids = [i for i, _, _ in staged if i != latest[0]]
+    if not ids:
+        return
+    _check_history(cur, source, ids, sql.SQL("""
+        (SELECT source_row_id AS id, captured_at AS insert_time, payload AS data
+         FROM rank_store.board_inbox WHERE source=%s)
+    """), (source,))
+    cur.execute("DELETE FROM rank_store.board_inbox WHERE source=%s AND source_row_id=ANY(%s)",
+                (source, ids))
+    if cur.rowcount != len(ids):
+        raise ValueError("inbox changed during sealing")
+
+
 def _merge(archived, live):
     by_id = {row[0]: row for row in archived}
     for row in live:
@@ -109,13 +188,19 @@ def _merge(archived, live):
 
 
 def archive_day(cur, source, day, *, apply=False):
-    """No raw deletion. Publish a complete new revision only after SQL readback."""
+    """Publish after SQL readback. Only verified primary staging rows may be released."""
     if day >= datetime.now(timezone.utc).date():
         raise ValueError("only closed UTC days can be sealed")
     if apply:
         lock_source(cur, source)
     revision, old = _load(cur, source, day)
-    live = _live(cur, source, day)
+    active = _active_source(cur, source)
+    release = apply and active and primary.enabled()
+    staged = _staged(cur, source, day, for_update=bool(release)) if active else []
+    # Include the entire switch day, even when the final legacy row had
+    # already been archived. Later days need no reads of the old table.
+    legacy = [] if active and (active[0] is None or active[0] < _bounds(day)[0]) else _live(cur, source, day)
+    live = _merge(legacy, staged)
     if live:
         # A manual edit might move an already captured ID to a different
         # UTC day. Its original block must stay authoritative.
@@ -136,6 +221,8 @@ def archive_day(cur, source, day, *, apply=False):
         if cur.rowcount and not rows:
             raise ValueError("pending day has no snapshots")
     if not rows or rows == old:
+        if release:
+            _release_staged(cur, source, staged)
         return revision, len(rows)
     if len(rows) > MAX_ROWS:
         raise ValueError("too many snapshots")
@@ -158,6 +245,8 @@ def archive_day(cur, source, day, *, apply=False):
         raise ValueError("archive readback mismatch")
     cur.execute("UPDATE rank_store.raw_day SET verified_at=clock_timestamp() "
                 "WHERE source=%s AND day_utc=%s", (source, day))
+    if release:
+        _release_staged(cur, source, staged)
     return revision + 1, len(rows)
 
 
@@ -199,6 +288,8 @@ def compact_day(cur, source, day, *, apply=False):
     if day >= datetime.now(timezone.utc).date() - timedelta(days=7):
         raise ValueError("inside retention window")
     lock_source(cur, source)
+    if _active_source(cur, source):
+        raise ValueError("legacy compaction disabled for primary source")
     target = sql.Identifier("public", source)
     if apply:
         # Exclude uncoordinated inserts and updates between coverage checks
@@ -241,25 +332,7 @@ def compact_day(cur, source, day, *, apply=False):
         raise ValueError("latest board is missing, empty, inconsistent or inside selected day")
     if current[2] in ids:
         raise ValueError("highest source id is inside selected day")
-    cur.execute(sql.SQL("""
-        SELECT count(*) FROM {} r
-        JOIN public.etl_checkpoint k ON k.source=%s AND r.id<=k.last_id
-        JOIN rank_store.capture c ON c.source=k.source AND c.source_row_id=r.id
-                                  AND c.captured_at=r.insert_time
-                                  AND c.payload_sha256=sha256(convert_to(r.data::text,'UTF8'))
-        WHERE r.id=ANY(%s) AND c.item_count>0 AND c.item_count=(
-            SELECT sum(cardinality(h.topic_ids)) FROM rank_store.board_history h
-            WHERE h.capture_id=c.id)
-          AND NOT EXISTS (
-            SELECT 1 FROM rank_store.board_history h
-            CROSS JOIN LATERAL unnest(h.topic_ids,h.url_ids) AS item(topic_id,url_id)
-            LEFT JOIN public.hot_topic t ON t.id=item.topic_id AND t.source=c.source
-            LEFT JOIN rank_store.url_dict u ON u.id=item.url_id
-            WHERE h.capture_id=c.id
-              AND (t.id IS NULL OR (item.url_id IS NOT NULL AND u.id IS NULL)))
-    """).format(target), (source, ids))
-    if cur.fetchone()[0] != len(ids):
-        raise ValueError("incomplete ETL or history coverage")
+    _check_history(cur, source, ids, target)
     if apply:
         cur.execute(sql.SQL("DELETE FROM {} WHERE id=ANY(%s)").format(target), (ids,))
         if cur.rowcount != len(ids):
@@ -270,6 +343,8 @@ def compact_day(cur, source, day, *, apply=False):
 def restore_day(cur, source, day, *, apply=False):
     """Insert missing IDs only. Never overwrite rows or rewind a live sequence."""
     lock_source(cur, source)
+    if _active_source(cur, source):
+        raise ValueError("use primary rollback for an active source")
     rows = read_day(cur, source, day)
     target = sql.Identifier("public", source)
     if apply:
@@ -291,7 +366,7 @@ def restore_day(cur, source, day, *, apply=False):
 
 
 def seal_pending(conn, limit=12):
-    """Drain a small, bounded batch after a crawl. Never compact or open today's block."""
+    """Drain a bounded batch after a crawl. Never delete legacy rows or seal today."""
     deadline = monotonic() + 20
     with conn, conn.cursor() as cur:
         cur.execute("SET LOCAL statement_timeout='5s'")

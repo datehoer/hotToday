@@ -38,6 +38,7 @@ export const ARCHIVE_DAYS = 30
 
 const tables = [
   "current_board",
+  "board_inbox",
   "history_cursor",
   "raw_day",
   "raw_pending",
@@ -225,5 +226,28 @@ export async function storageReader(query: Query) {
     )
   }
 
-  return { round, status, capacity }
+  // An outage can outlast the console's recent run history. Prefer the
+  // last successful time even when it is older than the freshness warning.
+  async function lastSaved(ids: string[]) {
+    const times = new Map<string, number>()
+    for (const table of ["current_board", "board_inbox"] as const) {
+      const missing = ids.filter((id) => !times.has(id))
+      if (!missing.length) break
+      const result = await read(table, () =>
+        query<{ source: string; captured_at: number }>(
+          `select source, max(captured_at) as captured_at
+           from rank_store.${table}
+           where source = any($1::text[])
+             and captured_at between 0 and floor(extract(epoch from now()))::bigint
+           group by source`,
+          [missing]
+        )
+      )
+      if ("data" in result)
+        for (const row of result.data) times.set(row.source, row.captured_at)
+    }
+    return times
+  }
+
+  return { round, status, capacity, lastSaved }
 }

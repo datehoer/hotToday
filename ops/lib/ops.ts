@@ -176,16 +176,24 @@ export const getBoard = cache(async () => {
   return { latest, running, progress, rounds: done, sources }
 })
 
-// Sources with no ok run in the loaded history: read the time of the newest snapshot in their own table.
+// For long outages consult current and staged captures before the legacy fallback.
 // A source that has never saved has no table (task.py makes it on the first save), and one missing
 // table would fail the whole query, and with it every page (the sidebar reads the board).
 async function fillLastOk(sources: Source[]) {
   const named = sources.map((s) => s.id).filter((id) => /^[a-z0-9_]+$/.test(id))
   if (!named.length) return
+  const reader = await storageReader(query)
+  const saved = await reader.lastSaved(named)
+  for (const source of sources) {
+    const timestamp = saved.get(source.id)
+    if (timestamp != null) source.lastOk = timestamp
+  }
+  const unresolved = named.filter((id) => !saved.has(id))
+  if (!unresolved.length) return
   const ids = (
     await query<{ id: string }>(
-      "select id from unnest($1::text[]) id where to_regclass(quote_ident(id)) is not null",
-      [named]
+      "select id from unnest($1::text[]) id where to_regclass('public.' || quote_ident(id)) is not null",
+      [unresolved]
     )
   ).map((r) => r.id)
   if (!ids.length) return
@@ -193,7 +201,7 @@ async function fillLastOk(sources: Source[]) {
   const sql = ids
     .map(
       (id) =>
-        `(select '${id}' as source, insert_time from "${id}" t order by t.id desc limit 1)`
+        `(select '${id}' as source, insert_time from public."${id}" t order by insert_time desc nulls last, t.id desc limit 1)`
     )
     .join(" union all ")
   const rows = await query<{ source: string; insert_time: number }>(sql)

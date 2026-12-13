@@ -31,6 +31,16 @@ def snapshots(cur, table, cutoff, include_archived=False, *, through_id=None):
                 .format(sql.Identifier("public", table)), (cutoff, through_id, through_id))
     live = cur.fetchall()
     if include_archived:
+        # Read the staging rows before enumerating sealed days. If sealing
+        # commits in between, duplicates are verified and counted only once.
+        cur.execute("SELECT to_regclass('rank_store.board_inbox') IS NOT NULL")
+        if cur.fetchone()[0]:
+            cur.execute("""
+                SELECT source_row_id, captured_at, payload::text FROM rank_store.board_inbox
+                WHERE source=%s AND captured_at >= %s AND (%s IS NULL OR source_row_id<=%s)
+                ORDER BY captured_at,source_row_id
+            """, (table, cutoff, through_id, through_id))
+            live = merge(live, cur.fetchall(), key=lambda r: (r[1], r[0]))
         cur.execute("SELECT day_utc FROM rank_store.raw_day WHERE source=%s "
                     "AND day_utc >= %s ORDER BY day_utc",
                     (table, datetime.fromtimestamp(cutoff, timezone.utc).date()))
@@ -111,7 +121,8 @@ def main():
     ap.add_argument('--include-archived', action='store_true',
                     help='合并校验过的压缩日块，只补缺失话题，保留已有统计和向量')
     args = ap.parse_args()
-    archived = args.include_archived or os.getenv('HOT_WRITE_HISTORY') == '1'
+    archived = (args.include_archived or os.getenv('HOT_WRITE_HISTORY') == '1'
+                or os.getenv('HOT_BOARD_PRIMARY') == '1')
 
     cutoff = int(time.time()) - args.months * 30 * 86400
     conn = psycopg2.connect(host=PG_HOST, port=PG_PORT, dbname=PG_DB,

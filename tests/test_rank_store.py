@@ -153,6 +153,28 @@ class StoreTests(unittest.TestCase):
             self.cur.execute("UPDATE rank_store.current_board SET captured_at=1, payload='[]'")
             self.assertEqual(repair.last_success(self.cur, SOURCE), (now, PAYLOAD))
 
+    def test_primary_repair_and_historical_backfill_preserve_staged_data(self):
+        self.save(START)
+        self.cur.execute("""CREATE TABLE rank_store.board_inbox (
+            source text, source_row_id bigint, captured_at bigint, payload jsonb)""")
+        self.cur.execute("""INSERT INTO rank_store.board_inbox VALUES
+            (%s,2,%s,%s),(%s,3,%s,'[]'),(%s,4,%s,'[{}]')""",
+                         (SOURCE, START+1, json.dumps(PAYLOAD), SOURCE, START+2,
+                          SOURCE, int(time.time()) + 999))
+        with patch.dict(os.environ, HOT_BOARD_PRIMARY="1"):
+            self.assertEqual(repair.last_success(self.cur, SOURCE), (START, PAYLOAD))
+            self.cur.execute("DELETE FROM rank_store.current_board")
+            self.assertEqual(repair.last_success(self.cur, SOURCE), (START+1, PAYLOAD))
+        snapshots = list(backfill.snapshots(self.cur, SOURCE, START, True, through_id=2))
+        self.assertEqual(snapshots, [(PAYLOAD, START), (PAYLOAD, START+1)])
+        self.cur.execute("""INSERT INTO rank_store.board_inbox
+                            SELECT %s,id,insert_time,data FROM douban_movie""", (SOURCE,))
+        self.assertEqual(list(backfill.snapshots(self.cur, SOURCE, START, True, through_id=2)),
+                         snapshots)
+        self.cur.execute("UPDATE rank_store.board_inbox SET payload='[]' WHERE source_row_id=1")
+        with self.assertRaisesRegex(ValueError, "differs"):
+            list(backfill.snapshots(self.cur, SOURCE, START, True, through_id=2))
+
     def test_history_replays_multiple_positions_without_duplicate_counts(self):
         self.save()
         self.assertEqual(self.ingest(), history.Metrics(2, 0, 1))

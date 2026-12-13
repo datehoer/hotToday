@@ -20,7 +20,7 @@ WITH tracked AS (
         CASE
             WHEN n.nspname = 'ops' THEN 'ops'
             WHEN n.nspname = 'rank_store' THEN CASE
-                WHEN c.relname = 'current_board' THEN 'current'
+                WHEN c.relname IN ('current_board', 'board_inbox', 'primary_source') THEN 'current'
                 WHEN c.relname IN ('raw_day', 'raw_pending') THEN 'archives'
                 WHEN c.relname = 'embedding_job' THEN 'queue'
                 WHEN c.relname IN ('capture', 'board_history', 'history_cursor',

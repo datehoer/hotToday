@@ -19,7 +19,7 @@ const labels = {
   topics: ["Topics and embeddings", "标题、详情与向量"],
   topic_indexes: ["Topic indexes", "标题与详情普通索引"],
   vector_indexes: ["Vector indexes", "向量索引"],
-  current: ["Latest boards", "最新榜单"],
+  current: ["Latest boards and staging", "最新榜单和暂存快照"],
   history: ["Board history", "榜单历史"],
   archives: ["Daily archives", "压缩日包"],
   queue: ["Embedding queue", "向量队列"],

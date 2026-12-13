@@ -19,6 +19,7 @@ import psycopg2
 from loguru import logger
 
 import plugins
+from etl import primary
 from etl.current_board import save_snapshot
 from etl.history import Metrics
 from plugins import redact
@@ -130,13 +131,15 @@ def crawl(cur, spec):
         items = None
     if cur:
         try:
-            cur.execute(TABLE_SQL.format(table))
+            if not primary.enabled():
+                cur.execute(TABLE_SQL.format(table))
             save_snapshot(cur, table, json.dumps(data), int(time.time()),
                           mirror=os.getenv("HOT_WRITE_CURRENT") == "1",
                           ordered=os.getenv("HOT_WRITE_HISTORY") == "1")
         except Exception as err:
-            logger.exception(f"Error inserting into {table}: {err}")
-            return "error", items, redact(f"insert: {err}")
+            # PostgreSQL diagnostics can include the entire failed JSONB row.
+            logger.error(f"Error inserting into {table}: {type(err).__name__}")
+            return "error", items, f"insert: {type(err).__name__}"
     return "ok", items, None
 
 
@@ -152,6 +155,7 @@ def run_round():
     open_log_file()
     run_start = time.monotonic()
     logger.info("task.py start")
+    use_inbox = primary.enabled()
     history = os.getenv("HOT_WRITE_HISTORY") == "1"
     specs, bad = plugins.load_sources()
     enabled = [s for s in specs if s["enabled"]]
@@ -171,6 +175,14 @@ def run_round():
     cur = conn.cursor()
     if history or os.getenv("HOT_WRITE_CURRENT") == "1":
         cur.execute("SET lock_timeout='3s'")
+    try:
+        if use_inbox:
+            primary.check_schema(cur)
+        else:
+            primary.require_legacy(cur)
+    except Exception:
+        conn.close()
+        raise
     round_at = int(time.time())
     record(cur, OPS_SCHEMA)
     record(cur, "DELETE FROM ops.round WHERE started_at < %s", (round_at - OPS_KEEP_DAYS * 86400,))

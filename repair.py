@@ -500,17 +500,30 @@ def is_bad(run, normal):
 
 
 def last_success(cur, key):
-    """源表最新一行 (hot-rank-web 读的就是它): (insert_time, data), 没有就是 (None, None)"""
-    if os.getenv("HOT_WRITE_CURRENT") == "1":
+    """Read the latest successful capture even during an extended outage."""
+    primary = os.getenv("HOT_BOARD_PRIMARY") == "1"
+    if primary or os.getenv("HOT_WRITE_CURRENT") == "1":
+        now = int(time.time())
         try:
             cur.execute("SELECT captured_at, payload FROM rank_store.current_board "
-                        "WHERE source=%s AND captured_at >= %s", (key, int(time.time()) - 5400))
+                        "WHERE source=%s AND captured_at BETWEEN %s AND %s",
+                        (key, 0 if primary else now - 5400, now))
             board = cur.fetchone()
-            if board:
+            if board and not plugins.empty_board(key, board[1]):
                 return board[0], board[1]
         except psycopg2.Error:
             # repair.connect uses autocommit, so a failed optional read is isolated.
             pass
+        if primary:
+            try:
+                cur.execute("SELECT captured_at, payload FROM rank_store.board_inbox "
+                            "WHERE source=%s AND captured_at BETWEEN 0 AND %s "
+                            "ORDER BY captured_at DESC, source_row_id DESC LIMIT 2", (key, now))
+                for stamp, data in cur.fetchall():
+                    if not plugins.empty_board(key, data):
+                        return stamp, data
+            except psycopg2.Error:
+                pass
     try:
         cur.execute(sql.SQL("SELECT insert_time, data FROM {} "
                             "ORDER BY insert_time DESC NULLS LAST, id DESC LIMIT 1")
@@ -1401,11 +1414,12 @@ def approve(cur, task_id, by):
 
 
 def verify(cur, task_id, key):
-    """批准后用生产代码立即跑一次这个源: 和整点那轮一样写进源表, 再清洗这张表, 结果记在任务的 verify 里。
+    """批准后用当前采集路径写入并清洗这个来源，结果记录在任务的 verify 里。
     只试一次, 最多 VERIFY_SECONDS 秒; 是否恢复仍看之后的两轮"""
     import io
 
     import task as runner
+    from etl.history import Metrics
     from etl.incremental import run_incremental
 
     started = time.monotonic()
@@ -1420,7 +1434,10 @@ def verify(cur, task_id, key):
     if status == "ok":
         try:
             with contextlib.redirect_stdout(io.StringIO()):  # 它按表打印进度; 运维页把最后一行输出当结果
-                run_incremental(only=key)
+                metrics = Metrics()
+                run_incremental(only=key, metrics=metrics)
+                if metrics.failed_sources:
+                    raise RuntimeError("incremental ETL failed for this source")
             result["cleaned"] = True
         except Exception as err:
             result["etl_error"] = redact(err, 200)

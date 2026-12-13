@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from config import PG_HOST, PG_PORT, PG_DB, PG_USER, PG_PASSWORD  # noqa: E402
 from plugins import extract_items  # noqa: E402
 from etl.history import Metrics, lock_source, write_batch  # noqa: E402
+from etl import primary  # noqa: E402
 
 BATCH = 500
 EXCLUDE = {'hot_topic', 'hot_topic_detail', 'etl_checkpoint', 'agent_block_log'}  # agent_block_log 是 hot-rank-web 的表
@@ -100,6 +101,9 @@ def process_batch(conn, cur, table, rows):
 
 def process_table(conn, table, last_id, *, history=False, metrics=None):
     """Return upsert inputs, snapshot count and last processed raw id."""
+    use_inbox = primary.enabled()
+    if use_inbox and not history:
+        raise ValueError("primary ETL requires history")
     target = sql.Identifier("public", table)
     processed = items = 0
     cursor_id = last_id
@@ -110,10 +114,32 @@ def process_table(conn, table, last_id, *, history=False, metrics=None):
             lock_source(cur, table)
             cur.execute("SELECT last_id FROM public.etl_checkpoint WHERE source=%s", (table,))
             cursor_id = (cur.fetchone() or (0,))[0]
+            boundary = None
+            if use_inbox:
+                cur.execute("SELECT first_row_id FROM rank_store.primary_source "
+                            "WHERE source=%s AND active", (table,))
+                boundary = cur.fetchone()
             digest = sql.SQL(",sha256(convert_to(data::text,'UTF8'))" if history else "")
-            cur.execute(sql.SQL("SELECT id, data, insert_time{} FROM {} "
-                                "WHERE id > %s ORDER BY id LIMIT %s").format(digest, target),
-                        (cursor_id, BATCH))
+            if boundary:
+                # A source may still have unprocessed legacy rows on the first
+                # pass. Its original sequence places all of them before this ID.
+                tail = sql.SQL("")
+                params = ()
+                if cursor_id < boundary[0]:
+                    tail = sql.SQL("SELECT id,data,insert_time FROM {} "
+                                   "WHERE id>%s AND id<%s UNION ALL ").format(target)
+                    params = (cursor_id, boundary[0])
+                cur.execute(sql.SQL("""
+                    SELECT id,data,insert_time{} FROM (
+                       {} SELECT source_row_id AS id,payload AS data,captured_at AS insert_time
+                       FROM rank_store.board_inbox WHERE source=%s AND source_row_id>%s
+                           AND source_row_id >= %s
+                    ) snapshots ORDER BY id LIMIT %s
+                """).format(digest, tail), params + (table, cursor_id, boundary[0], BATCH))
+            else:
+                cur.execute(sql.SQL("SELECT id, data, insert_time{} FROM {} "
+                                    "WHERE id > %s ORDER BY id LIMIT %s").format(digest, target),
+                            (cursor_id, BATCH))
             rows = cur.fetchall()
             if not rows:
                 break
@@ -124,6 +150,17 @@ def process_table(conn, table, last_id, *, history=False, metrics=None):
                 n = process_batch(conn, cur, table, rows)
             cursor_id = rows[-1][0]
             cur.execute(CHECKPOINT_SQL, (table, cursor_id, int(time.time()), n, len(rows)))
+            if boundary:
+                # A formerly latest raw row may now be eligible for release.
+                # Revisit its verified day once a newer snapshot has arrived.
+                cur.execute("""
+                    INSERT INTO rank_store.raw_pending (source, day_utc)
+                    SELECT DISTINCT source,(to_timestamp(captured_at) AT TIME ZONE 'UTC')::date
+                    FROM rank_store.board_inbox WHERE source=%s AND source_row_id<=%s
+                      AND captured_at < (SELECT max(captured_at) FROM rank_store.board_inbox
+                                         WHERE source=%s)
+                    ON CONFLICT DO NOTHING
+                """, (table, cursor_id, table))
         # Only count committed work. A later failed batch is independently retryable.
         processed += n
         items += len(rows)
@@ -141,8 +178,21 @@ def run_incremental(only=None, *, metrics=None):
                             user=PG_USER, password=PG_PASSWORD)
     conn.autocommit = False
     cur = conn.cursor()
-    sources = get_sources(cur, only)
-    checkpoints = get_checkpoints(cur)
+    try:
+        use_inbox = primary.enabled()
+        if use_inbox:
+            primary.check_schema(cur)
+        else:
+            primary.require_legacy(cur, only)
+        sources = get_sources(cur, only)
+        if use_inbox and not only:
+            # Include registered sources independently of legacy table discovery.
+            cur.execute("SELECT source FROM rank_store.primary_source WHERE active")
+            sources = sorted(set(sources).union(row[0] for row in cur.fetchall()))
+        checkpoints = get_checkpoints(cur)
+    except Exception:
+        conn.close()
+        raise
     t0 = time.monotonic()
     total_new = total_items = 0
     skipped = 0
@@ -154,7 +204,7 @@ def run_incremental(only=None, *, metrics=None):
                 conn, table, last_id, history=history, metrics=metrics)
         except Exception as exc:
             metrics.failed_sources += 1
-            print(f'{table:22s} ERROR: {exc}', flush=True)
+            print(f'{table:22s} ERROR: {type(exc).__name__}', flush=True)
             continue
         if items == 0:
             skipped += 1

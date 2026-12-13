@@ -5,6 +5,24 @@ import { ARCHIVE_DAYS, FRESH_MINUTES, storageReader } from "../lib/storage.ts"
 
 const now = 1_800_000_000
 const enabled = ["first", "late", "missing", "new"]
+
+test("last success survives a long outage and probes the inbox only for gaps", async () => {
+  const reader = await readerFor({
+    current_board: (sql) => {
+      assert.doesNotMatch(sql, /payload|5400/)
+      return [{ source: "first", captured_at: 41 }]
+    },
+    board_inbox: (sql, args) => {
+      assert.match(sql, /max\(captured_at\)/)
+      assert.deepEqual(args, [["late", "missing"]])
+      return [{ source: "late", captured_at: 42 }]
+    },
+  })
+  const saved = await reader.lastSaved(["first", "late", "missing"])
+  assert.deepEqual([...saved], [["first", 41], ["late", 42]])
+  const old = await readerFor({})
+  assert.equal((await old.lastSaved(["first"])).size, 0)
+})
 const position = (source, id, age) => ({
   source,
   source_row_id: String(id),
