@@ -9,7 +9,7 @@ export default async function ConsoleLayout({
 }: Readonly<{ children: React.ReactNode }>) {
   const user = await requireUser()
   const t = await getT()
-  const { latest, running, progress, sources } = await getBoard()
+  const { latest, running, progress, liveSources: sources } = await getBoard()
   const round = running ?? latest
   const ok = running
     ? progress.filter((r) => r.status === "ok").length

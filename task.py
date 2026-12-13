@@ -5,7 +5,8 @@
     python task.py                                     跑一轮 (容器每个整点调用)
     python task.py --only weibo_hot_search douyin_hot  只抓不写库, 用来试跑
     python task.py --check                             校验全部 source.yaml, 列出镜像缺的依赖
-    python task.py --config                            打印当前生效的配置 (JSON, 运维页的配置页读它)
+    python task.py --config                            打印当前生效的配置 (JSON)
+    python task.py --config --section sources --page 2 只读取第 2 页源配置
 """
 import argparse
 from contextlib import closing
@@ -18,12 +19,12 @@ import time
 import psycopg2
 from loguru import logger
 
+import config
 import plugins
 from etl import primary
 from etl.current_board import save_snapshot
 from etl.history import Metrics
 from plugins import redact
-from config import PG_HOST, PG_DB, PG_PORT, PG_USER, PG_PASSWORD
 
 PG_CONNECT_TIMEOUT = int(os.getenv("HOT_PG_CONNECT_TIMEOUT", "10"))
 OPS_KEEP_DAYS = 30  # ops.round / ops.run 保留天数
@@ -163,11 +164,11 @@ def run_round():
                 f"{len(specs) - len(enabled)} 个停用, {len(bad)} 个配置错误")
     logger.info("Connecting to PostgreSQL...")
     conn = psycopg2.connect(
-        host=PG_HOST,
-        port=PG_PORT,
-        user=PG_USER,
-        password=PG_PASSWORD,
-        database=PG_DB,
+        host=config.PG_HOST,
+        port=config.PG_PORT,
+        user=config.PG_USER,
+        password=config.PG_PASSWORD,
+        database=config.PG_DB,
         connect_timeout=PG_CONNECT_TIMEOUT,
     )
     # 每个源单独提交: 一个源写库失败不会连累后面的源, 运维页也能看到本轮进度
@@ -243,8 +244,8 @@ def run_round():
         try:
             from etl.raw_day import seal_pending
             with closing(psycopg2.connect(
-                    host=PG_HOST, port=PG_PORT, dbname=PG_DB, user=PG_USER,
-                    password=PG_PASSWORD, connect_timeout=PG_CONNECT_TIMEOUT)) as archive_conn:
+                    host=config.PG_HOST, port=config.PG_PORT, dbname=config.PG_DB,
+                    user=config.PG_USER, password=config.PG_PASSWORD, connect_timeout=PG_CONNECT_TIMEOUT)) as archive_conn:
                 sealed, pending_failures = seal_pending(archive_conn)
             logger.info(f"封存 {sealed} 个日包，待重试 {pending_failures} 个")
             if pending_failures:
@@ -316,18 +317,40 @@ def check_sources():
     return 1 if bad or lacking else 0
 
 
-def print_config():
-    """源、代理和 AI 修复的当前配置, 打印成 JSON; 代理账号和 URL 里的密钥已去掉"""
-    import repair
-    specs, bad = plugins.load_sources(import_entries=False)
-    sources = [{
+def source_configs(folders):
+    specs, bad = plugins.load_sources(import_entries=False, folders=folders)
+    return [{
         "key": spec["key"], "name": spec["name"], "enabled": spec["enabled"],
         "disabled_reason": spec.get("disabled_reason"), "schedule": spec["schedule"], "timeout": spec["timeout"],
         "retries": spec["retries"], "proxy": spec["proxy"], "type": spec["fetch"]["type"],
         "target": redact(spec["fetch"].get("url") or spec["fetch"].get("entry") or ""),
-    } for spec in specs] + [{"key": key, "error": error} for key, error in bad.items()]
-    print(json.dumps({"sources": sources, "proxies": {name: redact(url) for name, url in plugins.PROXIES.items()},
-                      "keep_days": OPS_KEEP_DAYS, "repair": repair.settings(repair.connect())}, ensure_ascii=False))
+    } for spec in specs] + [{"key": key, "error": redact(error)} for key, error in bad.items()]
+
+
+def read_config(section="all", page=1, size=20, search=""):
+    """默认保留完整 CLI 输出。运维页先按目录名分页, 只校验本页, 不查询 AI 模型。"""
+    result = {}
+    if section in ("sources", "all"):
+        folders = plugins.source_folders()
+        if section == "sources":
+            size = min(100, max(1, size))
+            result["total"] = len(folders)
+            folders = [f for f in folders if search.lower() in f.name.lower()]
+            page = max(1, min(page, (len(folders) + size - 1) // size))
+            result.update(page=page, matches=len(folders))
+            folders = folders[(page - 1) * size:page * size]
+        result["sources"] = sorted(source_configs(folders), key=lambda s: s["key"])
+        result["proxies"] = {name: redact(url) for name, url in plugins.PROXIES.items()}
+        result["keep_days"] = OPS_KEEP_DAYS
+    if section == "usage":
+        # 全局代理使用情况只在点开时计算, 只给出源标识和名称。
+        specs, _ = plugins.load_sources(import_entries=False)
+        result["usage"] = {name: [{"key": s["key"], "name": s["name"], "enabled": s["enabled"]}
+                                  for s in specs if s["proxy"] == name] for name in plugins.PROXIES}
+    if section in ("repair", "all"):
+        import repair
+        result["repair"] = repair.settings(repair.connect())
+    return result
 
 
 if __name__ == "__main__":
@@ -335,11 +358,22 @@ if __name__ == "__main__":
     parser.add_argument("--only", nargs="+", metavar="KEY", help="只抓这几个源, 不写库也不跑清洗")
     parser.add_argument("--check", action="store_true", help="校验 sources/*/source.yaml, 列出镜像缺的依赖")
     parser.add_argument("--config", action="store_true", help="打印当前生效的配置 (JSON)")
+    parser.add_argument("--section", choices=["all", "sources", "repair", "usage"])
+    parser.add_argument("--page", type=int)
+    parser.add_argument("--page-size", type=int)
+    parser.add_argument("--search", help="按源标识搜索")
     args = parser.parse_args()
+    paging = args.page is not None or args.page_size is not None or args.search is not None
+    if not args.config and (args.section or paging):
+        parser.error("配置选项需要和 --config 一起用")
+    if paging and args.section != "sources":
+        parser.error("分页和搜索需要 --section sources")
     if args.check:
         sys.exit(check_sources())
     elif args.config:
-        print_config()
+        size = args.page_size if args.page_size is not None else 20
+        result = read_config(args.section or "all", args.page or 1, size, args.search or "")
+        print(json.dumps(result, ensure_ascii=False))
     elif args.only:
         try_sources(args.only)
     else:

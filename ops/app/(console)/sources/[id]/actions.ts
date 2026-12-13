@@ -4,8 +4,16 @@ import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { refresh } from "next/cache"
 
+import { TASKS, taskPrompt } from "@/lib/agent-task"
 import { requireUser } from "@/lib/auth"
-import { done, failed, getT, latestRepairId, type Reply } from "@/lib/ops"
+import {
+  done,
+  failed,
+  getSource,
+  getT,
+  latestRepairId,
+  type Reply,
+} from "@/lib/ops"
 
 const run = promisify(execFile)
 const REPAIR = ["hottoday-spider", "python", "/app/repair.py"]
@@ -97,9 +105,23 @@ export async function chatAction(
   const user = await requireUser()
   const t = await getT()
   const id = String(form.get("id") ?? "")
-  const text = String(form.get("text") ?? "")
+  const key = String(form.get("source") ?? "")
+  let text = String(form.get("text") ?? "")
     .replaceAll("\0", "")
     .trim()
+  if (key) {
+    const task = TASKS.find((value) => value === form.get("task"))
+    if (
+      id !== "new" ||
+      !task ||
+      !/^[a-z0-9_]{1,40}$/.test(key) ||
+      !(await getSource(key))
+    )
+      return failed(
+        t("Choose an existing source and task", "请选择已有的源和任务")
+      )
+    text = [taskPrompt(t, task, key), text].filter(Boolean).join("\n\n")
+  }
   if (!/^(\d+|new)$/.test(id) || !text || text.length > 4000)
     return failed(
       t("Write a message (up to 4,000 characters)", "消息要在 4000 字以内")
@@ -118,6 +140,7 @@ export async function chatAction(
         "--by",
         user,
         `--text=${text}`,
+        ...(key ? [`--source=${key}`] : []),
       ],
       { timeout: 30_000 }
     )

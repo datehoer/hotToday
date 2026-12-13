@@ -46,6 +46,12 @@ import {
   saveSubpool,
   testModel,
 } from "@/app/(console)/config/actions"
+import { AgentTarget } from "@/components/agent-target"
+import {
+  taskPrompt,
+  type SourceChoice,
+  type SourceTask,
+} from "@/lib/agent-task"
 import { chatAction, repairAction } from "@/app/(console)/sources/[id]/actions"
 import { login, logout, setLang } from "@/app/login/actions"
 import {
@@ -684,6 +690,30 @@ export function AutoRefresh({ seconds }: { seconds: number }) {
   return null
 }
 
+/** Jump straight to an older page without scrolling to the table footer. */
+export function PageJump({ page, links }: { page: number; links: string[] }) {
+  const router = useRouter()
+  const t = useT()
+  if (links.length < 2) return null
+  return (
+    <select
+      aria-label={t("Jump to page", "跳转到页")}
+      value={page}
+      onChange={(e) => router.push(links[Number(e.target.value) - 1])}
+      className="h-8 rounded-full border bg-background px-2 text-sm tabular-nums outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+    >
+      {links.map((link, i) => (
+        <option key={link} value={i + 1}>
+          {t(
+            `Page ${i + 1} of ${links.length}`,
+            `第 ${i + 1} 页，共 ${links.length} 页`
+          )}
+        </option>
+      ))}
+    </select>
+  )
+}
+
 /** "Load more": a link to the same page with a longer list (?n=…). It follows itself when it
  * scrolls into view, so the list keeps growing as you scroll; replace keeps one history entry. */
 export function LoadMore({
@@ -987,24 +1017,36 @@ export function RepairButtons({
 export function ChatComposer({
   id,
   busy,
+  sources = [],
+  initialSource,
   examples = [],
 }: {
   id: number | null
   busy: boolean // the model is still on the last message
+  sources?: SourceChoice[]
+  initialSource?: string
   examples?: string[]
 }) {
   const t = useT()
   const router = useRouter()
+  const [key, setKey] = useState(initialSource)
+  const [task, setTask] = useState<SourceTask>("fix")
+  const source = sources.find((s) => s.key === key) ?? null
+  const prompt = source ? taskPrompt(t, task, source.key) : ""
   const [text, setText] = useState("")
   const [error, setError] = useState<string | null>(null)
   const [pending, start] = useTransition()
   const send = () => {
-    if (!text.trim() || pending || busy) return
+    if ((!text.trim() && !source) || pending || busy) return
     setError(null)
     start(async () => {
       const form = new FormData()
       form.set("id", id ? String(id) : "new")
       form.set("text", text)
+      if (source) {
+        form.set("source", source.key)
+        form.set("task", task)
+      }
       const r = await chatAction(form).catch((e: Error): Reply => ({
         ok: false,
         text: e.message,
@@ -1022,6 +1064,28 @@ export function ChatComposer({
       }}
       className="flex flex-col gap-2"
     >
+      {!id && sources.length > 0 && (
+        <AgentTarget
+          t={t}
+          sources={sources}
+          source={source}
+          task={task}
+          busy={pending}
+          onSource={(s) => {
+            setKey(s?.key)
+            setError(null)
+          }}
+          onTask={setTask}
+        />
+      )}
+      {prompt && (
+        <p
+          aria-live="polite"
+          className="px-1 text-sm leading-relaxed text-muted-foreground"
+        >
+          {prompt}
+        </p>
+      )}
       <Textarea
         value={text}
         onChange={(e) => setText(e.target.value)}
@@ -1038,22 +1102,28 @@ export function ChatComposer({
             send()
           }
         }}
-        maxLength={4000}
+        disabled={pending}
+        maxLength={4000 - (prompt ? prompt.length + 2 : 0)}
         aria-label={t("Message", "消息")}
         placeholder={
-          id
+          source
             ? t(
-                "Ask a follow-up, or ask for another change… (don't paste cookies or passwords)",
-                "接着问，或者让它改别的……（别贴 cookie 和密码）"
+                "Add details (optional). Keep cookies and passwords private.",
+                "补充要求（可选），别贴 cookie 和密码。"
               )
-            : t(
-                "Ask why a source fails, or describe a source to add… (don't paste cookies or passwords)",
-                "问一个源为什么出错，或者说要加什么源……（别贴 cookie 和密码）"
-              )
+            : id
+              ? t(
+                  "Ask a follow-up, or ask for another change… (don't paste cookies or passwords)",
+                  "接着问，或者让它改别的……（别贴 cookie 和密码）"
+                )
+              : t(
+                  "Ask why a source fails, or describe a source to add… (don't paste cookies or passwords)",
+                  "问一个源为什么出错，或者说要加什么源……（别贴 cookie 和密码）"
+                )
         }
         className="max-h-60 min-h-20"
       />
-      {!text && examples.length > 0 && (
+      {!source && !text && examples.length > 0 && (
         <div className="flex flex-wrap gap-2">
           {examples.map((x) => (
             <Button
@@ -1073,10 +1143,18 @@ export function ChatComposer({
           {error}
         </p>
       )}
-      <div className="flex justify-end">
+      <div className="flex items-center justify-end gap-3">
+        {source && (
+          <span className="mr-auto text-xs text-muted-foreground">
+            {t(
+              "This chat stays on this source. Changes need your approval.",
+              "本对话只处理这个源，改动需要你确认才会应用。"
+            )}
+          </span>
+        )}
         <Button
           type="submit"
-          disabled={!text.trim() || pending || busy}
+          disabled={(!text.trim() && !source) || pending || busy}
           className="h-11 md:h-9"
         >
           {pending ? (

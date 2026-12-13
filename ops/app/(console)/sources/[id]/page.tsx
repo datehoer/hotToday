@@ -1,5 +1,6 @@
 import {
   RiArrowRightUpLine,
+  RiChatAiLine,
   RiCheckLine,
   RiCloseLine,
   RiErrorWarningLine,
@@ -11,8 +12,8 @@ import Link from "next/link"
 import { notFound } from "next/navigation"
 
 import {
-  AutoRefresh,
   LoadMore,
+  PageJump,
   RepairButtons,
   RoundBars,
   type RepairOp,
@@ -31,6 +32,8 @@ import {
   Stat,
   StatusBadge,
 } from "@/components/ops"
+import { LiveSources } from "@/components/live-sources"
+import { Pagination } from "@/components/pagination"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Spinner } from "@/components/ui/spinner"
@@ -55,6 +58,7 @@ import {
   cause,
   CAUSE,
   failing,
+  fixed,
   getRepairs,
   getRunsAfter,
   getSource,
@@ -67,14 +71,14 @@ import {
   type Repair,
   type Run,
 } from "@/lib/ops"
+import { historyPage, RUN_PAGE_SIZE } from "@/lib/pagination"
 import { cn, daysSince, fmtHour, fmtNum, listSize } from "@/lib/utils"
 
 type Props = {
   params: Promise<{ id: string }>
-  searchParams: Promise<{ runs?: string; items?: string }>
+  searchParams: Promise<{ page?: string; runs?: string; items?: string }>
 }
 
-const RUNS = 48 // per page; ops.run keeps 30 days
 const ITEMS = 20 // fills the card, so more load only when you scroll inside it
 
 export async function generateMetadata({
@@ -91,26 +95,28 @@ export default async function SourceDetail({ params, searchParams }: Props) {
   const data = await getSource((await params).id)
   if (!data) notFound()
   const { board, source: s } = data
+  const inProgress =
+    board.running && s.run.round_at === board.running.started_at
+  const pending = board.running && !inProgress
   const t = await getT()
   const query = await searchParams
-  const nRuns = listSize(query.runs, RUNS, 30 * 24)
   const nItems = listSize(query.items, ITEMS, 200)
   const [runPage, itemPage, repairs, files] = await Promise.all([
-    getSourceRuns(s.id, nRuns + 1),
+    getSourceRuns(s.id, historyPage(query), s.lastOk),
     getSourceItems(s.id, nItems + 1),
     getRepairs(s.id),
     getSourceFiles(s.id),
   ])
   const after = (await getRunsAfter(repairs.slice(0, 1))).get(repairs[0]?.id)
-  const runs = runPage.slice(0, nRuns)
+  const { runs, page, total } = runPage
+  const lastItems = fixed(s)?.items ?? runPage.lastItems
   const items = itemPage.slice(0, nItems)
-  // Each list grows on its own; the other keeps its length in the link.
-  const more = (key: "runs" | "items", n: number) =>
+  const href = (p: number, limit = nItems) =>
     `/sources/${s.id}?${new URLSearchParams({
-      ...(nRuns > RUNS && { runs: String(nRuns) }),
-      ...(nItems > ITEMS && { items: String(nItems) }),
-      [key]: String(n),
+      page: String(p),
+      ...(limit > ITEMS && { items: String(limit) }),
     })}`
+  const historyHref = (n: number) => `${href(n)}#history`
   const seen = s.history.filter(
     (h): h is Run => h != null && h.status !== "disabled"
   )
@@ -118,7 +124,6 @@ export default async function SourceDetail({ params, searchParams }: Props) {
   const avg = times.length
     ? times.reduce((a, b) => a + b, 0) / times.length
     : null
-  const lastOkRun = runs.find((r) => r.status === "ok")
   const host = items.map((i) => URL.parse(i.url ?? "")?.host).find(Boolean)
   // Consecutive rounds that wrote nothing, counting back from this one.
   const streak =
@@ -132,7 +137,7 @@ export default async function SourceDetail({ params, searchParams }: Props) {
           [t("Sources", "源"), "/sources"],
           [s.name],
         ]}
-        updated={board.latest?.finished_at}
+        updated={inProgress ? s.run.finished_at : board.latest?.finished_at}
       />
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle
@@ -143,25 +148,41 @@ export default async function SourceDetail({ params, searchParams }: Props) {
             </>
           }
           aside={
-            host && (
+            <div className="flex flex-wrap gap-2">
               <Button
                 variant="outline"
                 nativeButton={false}
-                render={
-                  <a
-                    href={`https://${host}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  />
-                }
+                render={<Link href={`/agent?source=${s.id}`} />}
               >
-                {t("Open", "打开")} {host.replace(/^www\./, "")}
-                <RiArrowRightUpLine data-icon="inline-end" />
+                <RiChatAiLine data-icon="inline-start" />
+                {t("Ask AI", "交给 AI 助手")}
               </Button>
-            )
+              {host && (
+                <Button
+                  variant="outline"
+                  nativeButton={false}
+                  render={
+                    <a
+                      href={`https://${host}`}
+                      target="_blank"
+                      rel="noreferrer"
+                    />
+                  }
+                >
+                  {t("Open", "打开")} {host.replace(/^www\./, "")}
+                  <RiArrowRightUpLine data-icon="inline-end" />
+                </Button>
+              )}
+            </div>
           }
         >
-          <span className="font-mono">{s.id}</span>
+          <span className="mr-3 font-mono">{s.id}</span>
+          <LiveSources version={board.versionFor(s.id)} source={s.id} />
+          {pending &&
+            t(
+              " · Previous result, awaiting this round",
+              " · 等待本轮采集，当前显示上次结果"
+            )}
         </PageTitle>
 
         {failing(s) && (
@@ -173,8 +194,8 @@ export default async function SourceDetail({ params, searchParams }: Props) {
             )}
             <AlertTitle>
               {t(
-                `This round: ${CAUSE[cause(s.run)!][0].toLowerCase()}, nothing written`,
-                `这一轮${CAUSE[cause(s.run)!][1]}，没写入`
+                `${pending ? "Last round" : "This round"}: ${CAUSE[cause(s.run)!][0].toLowerCase()}, nothing written`,
+                `${pending ? "上一轮" : "这一轮"}${CAUSE[cause(s.run)!][1]}，没写入`
               )}
             </AlertTitle>
             <AlertDescription>
@@ -184,10 +205,10 @@ export default async function SourceDetail({ params, searchParams }: Props) {
                   <br />
                 </>
               )}
-              {lastOkRun
+              {lastItems != null && s.lastOk
                 ? t(
-                    `Last write ${t.time(lastOkRun.finished_at)}, ${count(lastOkRun.items ?? 0, "item")}. `,
-                    `上一次写入是 ${t.time(lastOkRun.finished_at)}，${lastOkRun.items} 条。`
+                    `Last write ${t.time(s.lastOk)}, ${count(lastItems, "item")}. `,
+                    `上一次写入是 ${t.time(s.lastOk)}，${lastItems} 条。`
                   )
                 : s.lastOk
                   ? t(
@@ -218,8 +239,8 @@ export default async function SourceDetail({ params, searchParams }: Props) {
             <RiInbox2Line />
             <AlertTitle>
               {t(
-                `Only ${count(s.run.items ?? 0, "item")} this round, usually ${s.usual}`,
-                `这一轮只有 ${s.run.items} 条，平时 ${s.usual} 条`
+                `Only ${count(s.run.items ?? 0, "item")} ${pending ? "last round" : "this round"}, usually ${s.usual}`,
+                `${pending ? "上一轮" : "这一轮"}只有 ${s.run.items} 条，平时 ${s.usual} 条`
               )}
             </AlertTitle>
           </Alert>
@@ -252,11 +273,8 @@ export default async function SourceDetail({ params, searchParams }: Props) {
             label={t("Last write", "最近写入")}
             value={s.lastOk ? t.time(s.lastOk) : "—"}
             note={
-              lastOkRun
-                ? t(
-                    count(lastOkRun.items ?? 0, "item"),
-                    `${lastOkRun.items} 条`
-                  )
+              lastItems != null
+                ? t(count(lastItems, "item"), `${lastItems} 条`)
                 : s.lastOk
                   ? t("before the run records", "早于运行记录")
                   : t("no writes on record", "没有写入记录")
@@ -293,24 +311,26 @@ export default async function SourceDetail({ params, searchParams }: Props) {
             <CardContent className="flex-1">
               <RoundBars
                 label={t("Items", "条数")}
-                data={board.rounds.map((r, i) => {
-                  const h = s.history[i]
-                  return {
-                    key: String(r.started_at),
-                    hour: fmtHour(r.started_at),
-                    title: `${t.time(r.started_at)} · ${h ? t(...STATUS[h.status]) : t("no record", "没有记录")}`,
-                    value: h?.items ?? 0,
-                    href: `/runs/${r.started_at}`,
-                    tone:
-                      !h || h.status === "disabled"
-                        ? "muted"
-                        : failed(h)
-                          ? "bad"
-                          : isLow(h, s.usual)
-                            ? "low"
-                            : undefined,
+                data={(inProgress ? board.liveRounds : board.rounds).map(
+                  (r, i) => {
+                    const h = s.history[i]
+                    return {
+                      key: String(r.started_at),
+                      hour: fmtHour(r.started_at),
+                      title: `${t.time(r.started_at)} · ${h ? t(...STATUS[h.status]) : t("no record", "没有记录")}`,
+                      value: h?.items ?? 0,
+                      href: `/runs/${r.started_at}`,
+                      tone:
+                        !h || h.status === "disabled"
+                          ? "muted"
+                          : failed(h)
+                            ? "bad"
+                            : isLow(h, s.usual)
+                              ? "low"
+                              : undefined,
+                    }
                   }
-                })}
+                )}
               />
             </CardContent>
           </Card>
@@ -347,7 +367,7 @@ export default async function SourceDetail({ params, searchParams }: Props) {
                 ))}
               </ol>
               {itemPage.length > nItems && (
-                <LoadMore href={more("items", nItems + 20)}>
+                <LoadMore href={href(page, nItems + ITEMS)}>
                   {t("20 more", "再看 20 条")}
                 </LoadMore>
               )}
@@ -355,9 +375,18 @@ export default async function SourceDetail({ params, searchParams }: Props) {
           </Card>
         </div>
 
-        <Card className="py-2">
+        <Card id="history" className="scroll-mt-4 py-2">
           <CardHeader className="pt-4">
             <CardTitle>{t("Run history", "运行记录")}</CardTitle>
+            <CardAction>
+              <PageJump
+                page={page}
+                links={Array.from(
+                  { length: Math.ceil(total / RUN_PAGE_SIZE) },
+                  (_, i) => historyHref(i + 1)
+                )}
+              />
+            </CardAction>
           </CardHeader>
           <Table>
             <TableHeader>
@@ -410,14 +439,14 @@ export default async function SourceDetail({ params, searchParams }: Props) {
               ))}
             </TableBody>
           </Table>
-          {runPage.length > nRuns && (
-            <LoadMore href={more("runs", nRuns + RUNS)}>
-              {t(
-                `${RUNS} more rounds (${nRuns} shown)`,
-                `再看 ${RUNS} 轮（已显示 ${nRuns} 轮）`
-              )}
-            </LoadMore>
-          )}
+          <Pagination
+            t={t}
+            label={t("Run history", "运行记录")}
+            page={page}
+            total={total}
+            size={RUN_PAGE_SIZE}
+            href={historyHref}
+          />
         </Card>
 
         {files.length > 0 && (
@@ -534,7 +563,6 @@ async function RepairCard({
 
   return (
     <Card>
-      {r?.state === "analyzing" && <AutoRefresh seconds={4} />}
       <CardHeader>
         <CardTitle className="flex items-center gap-2">
           {t("AI repair", "AI 修复")}

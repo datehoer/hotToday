@@ -11,6 +11,8 @@ import { cache } from "react"
 
 import { requireUser } from "@/lib/auth"
 import { isLang, LANG_COOKIE, T } from "@/lib/i18n"
+import { CONFIG_PAGE_SIZE, pageBounds, RUN_PAGE_SIZE } from "@/lib/pagination"
+import { statusVersions } from "@/lib/source-events"
 import { storageReader } from "@/lib/storage"
 
 pg.types.setTypeParser(pg.types.builtins.INT8, Number)
@@ -42,7 +44,7 @@ export type Run = {
 export type Source = {
   id: string
   name: string
-  run: Run // result in the latest finished round
+  run: Run // most recent result, including a partial round on the Sources pages
   history: (Run | null)[] // oldest first, one slot per round
   usual: number | null // median items of the last 20 ok runs in history, given at least 5
   lastOk: number | null // epoch seconds of the last snapshot written
@@ -121,11 +123,9 @@ export const getBoard = cache(async () => {
     if (!byRound.has(run.round_at)) byRound.set(run.round_at, new Map())
     byRound.get(run.round_at)!.set(run.source, run)
   }
-  const current = latest
-    ? [...(byRound.get(latest.started_at)?.values() ?? [])]
-    : []
-  const sources = current.map((run): Source => {
-    const history = done.map(
+  const repairs = await repairStatuses(latest ?? running)
+  const makeSource = (run: Run, window: Round[]): Source => {
+    const history = window.map(
       (r) => byRound.get(r.started_at)?.get(run.source) ?? null
     )
     const oks = history.filter((h) => h?.status === "ok")
@@ -137,7 +137,8 @@ export const getBoard = cache(async () => {
     const usual =
       counts.length >= 5 ? counts[Math.floor(counts.length / 2)] : null
     const low = isLow(run, usual)
-    return {
+    const repair = repairs.find((r) => r.source === run.source)
+    const s: Source = {
       id: run.source,
       name: run.name,
       run,
@@ -145,35 +146,53 @@ export const getBoard = cache(async () => {
       usual,
       lastOk: oks.at(-1)?.finished_at ?? null,
       low,
-      repair: null,
+      repair: repair ?? null,
     }
-  })
-  const repairs = latest
-    ? await queryRepairs(
-        "state = any($1) or applied_at > $2",
-        [OPEN_REPAIR, latest.started_at],
-        "id desc",
-        200
-      )
-    : []
-  for (const s of sources) {
-    const r = repairs.find((r) => r.source === s.id)
-    s.repair = r ? { id: r.id, state: r.state, verify: r.verify } : null
     const v = fixed(s)
     if (v) {
       s.lastOk = Math.max(s.lastOk ?? 0, v.ts)
       s.low = isLow({ ...s.run, status: "ok", items: v.items }, s.usual)
     }
+    return s
   }
+  const current = latest ? byRound.get(latest.started_at) : null
+  const sources = Array.from(current?.values() ?? [], (run) =>
+    makeSource(run, done)
+  )
   await fillLastOk(
     sources.filter((s) => s.lastOk == null && s.run.status !== "disabled")
   )
-  const progress = running
-    ? [...(byRound.get(running.started_at)?.values() ?? [])].filter(
-        (r) => r.status !== "disabled"
-      )
+  // Keep aggregate charts on completed rounds. On Sources replace only rows
+  // that have reported, keeping each pending source's previous result.
+  const partial = running
+    ? Array.from(byRound.get(running.started_at)?.values() ?? [])
     : []
-  return { latest, running, progress, rounds: done, sources }
+  const progress = partial.filter((r) => r.status !== "disabled")
+  const liveRounds = running ? [...done, running].slice(-HISTORY) : done
+  const live = new Map(sources.map((s) => [s.id, s]))
+  for (const run of partial) {
+    const s = makeSource(run, liveRounds)
+    s.lastOk ??= live.get(run.source)?.lastOk ?? null
+    live.set(run.source, s)
+  }
+  const liveSources = running ? [...live.values()] : sources
+  const newest = running ?? latest
+  const versionFor = statusVersions(
+    newest?.started_at,
+    newest && phase(newest),
+    running ? partial.map((r) => r.source) : sources.map((s) => s.id),
+    repairs
+  )
+  return {
+    latest,
+    running,
+    progress,
+    rounds: done,
+    sources,
+    liveSources,
+    liveRounds,
+    versionFor,
+  }
 })
 
 // For long outages consult current and staged captures before the legacy fallback.
@@ -214,15 +233,32 @@ async function fillLastOk(sources: Source[]) {
 // Cached per request: generateMetadata and the page both read it.
 export const getSource = cache(async (id: string) => {
   const board = await getBoard()
-  const source = board.sources.find((s) => s.id === id)
+  const source = board.liveSources.find((s) => s.id === id)
   return source ? { board, source } : null
 })
 
-export const getSourceRuns = (id: string, limit: number) =>
-  queryRuns(
-    "select * from ops.run where source = $1 order by round_at desc limit $2",
-    [id, limit]
+export async function getSourceRuns(
+  id: string,
+  requested: number,
+  lastOk: number | null
+) {
+  // The summary must be independent of which page of history is open.
+  const [{ total, last_items }] = await query<{
+    total: number
+    last_items: number | null
+  }>(
+    `select count(*)::int as total,
+            max(items) filter (where status = 'ok' and finished_at = $2) as last_items
+       from ops.run where source = $1`,
+    [id, lastOk]
   )
+  const { page, offset } = pageBounds(requested, total, RUN_PAGE_SIZE)
+  const runs = await queryRuns(
+    "select * from ops.run where source = $1 order by round_at desc limit $2 offset $3",
+    [id, RUN_PAGE_SIZE, offset]
+  )
+  return { runs, page, total, lastItems: last_items }
+}
 
 export const getSourceItems = (id: string, limit: number) =>
   query<{ title: string; url: string | null; last_seen: number }>(
@@ -396,6 +432,52 @@ async function ifRepairs<T>(read: () => Promise<T>, none: T) {
   }
 }
 
+type RepairStatus = Pick<
+  Repair,
+  "id" | "state" | "source" | "verify" | "updated_at"
+> & { steps: number }
+
+async function repairStatuses(since: Round | null) {
+  if (!since) return []
+  return ifRepairs(
+    () =>
+      query<RepairStatus>(
+        `select id, source, state, updated_at, jsonb_array_length(steps) as steps, verify
+       from ops.repair where state = any($1) or applied_at > $2 order by id desc limit 200`,
+        [OPEN_REPAIR, since.started_at]
+      ),
+    []
+  )
+}
+
+async function readStatusVersions() {
+  const [round, previous] = await query<Round & { reported: string[] }>(
+    `select r.started_at, r.finished_at, r.crawl_ms, r.etl_ms,
+            array(select source from ops.run where round_at = r.started_at) as reported
+       from ops.round r order by started_at desc limit 2`
+  )
+  const since = round && !isDone(round) ? (previous ?? round) : round
+  return statusVersions(
+    round?.started_at,
+    round ? phase(round) : null,
+    round?.reported ?? [],
+    await repairStatuses(since ?? null)
+  )
+}
+
+// Share lightweight checks between tabs without holding a database connection
+// for the lifetime of an SSE request. No subscribers means no timer or query.
+let statusCheck:
+  { until: number; result: ReturnType<typeof readStatusVersions> } | undefined
+export async function getStatusVersion(source?: string) {
+  await requireUser()
+  const now = Date.now()
+  if (!statusCheck || statusCheck.until <= now) {
+    statusCheck = { until: now + 2500, result: readStatusVersions() }
+  }
+  return (await statusCheck.result)(source)
+}
+
 const queryRepairs = (
   where: string,
   args: unknown[],
@@ -482,6 +564,7 @@ export async function getRunsAfter(repairs: Repair[]) {
 export type ChatEvent = {
   ts: number
   kind: "user" | "step" | "reply" | "error" | "applied"
+  target?: string // first event in a source-specific chat
   by?: string // user, applied
   text?: string // user, reply, error, applied (repair.py's result line)
   tool?: string // step
@@ -546,9 +629,7 @@ export const getChat = (id: number) =>
     return masked
   }, null)
 
-// The spider's configuration as it sees it: `task.py --config` inside the container validates every
-// source.yaml and reports the AI repair settings (ops.setting merged with repair.py's defaults; no
-// passwords or keys). Takes about a second.
+// task.py --config reports only the requested section. Only AI settings need a model list.
 export type SourceConfig = {
   key: string
   name?: string
@@ -562,10 +643,18 @@ export type SourceConfig = {
   target?: string // fetch.url, or fetch.entry for python sources
   error?: string // source.yaml doesn't validate
 }
-export type SpiderConfig = {
+export type ConfigPage = {
   sources: SourceConfig[]
   proxies: Record<string, string>
-  keep_days: number
+  page: number
+  matches: number
+  total: number
+}
+export type ProxyUsage = Record<
+  string,
+  { key: string; name: string; enabled: boolean }[]
+>
+export type SpiderConfig = {
   repair: RepairSettings & {
     key: string | null // which line of hotToday/.env holds the key (never the key itself)
     models: string[] // GET {api_base}/models with that key, sorted
@@ -607,7 +696,17 @@ export type RepairSettings = Record<RepairLimit, number> & {
 
 const run = promisify(execFile)
 
-export async function getConfig() {
+type ConfigSections = {
+  sources: ConfigPage
+  repair: SpiderConfig
+  usage: { usage: ProxyUsage }
+}
+
+export async function getConfig<K extends keyof ConfigSections>(
+  section: K,
+  page = 1,
+  search = ""
+) {
   await requireUser()
   const { stdout } = await run(
     "/usr/bin/docker",
@@ -622,10 +721,21 @@ export async function getConfig() {
       "-B",
       "task.py",
       "--config",
+      "--section",
+      section,
+      ...(section === "sources"
+        ? [
+            "--page",
+            String(page),
+            "--page-size",
+            String(CONFIG_PAGE_SIZE),
+            `--search=${search}`,
+          ]
+        : []),
     ],
     { timeout: 30_000, maxBuffer: 8 << 20 }
   )
-  return JSON.parse(maskIp(stdout)) as SpiderConfig
+  return JSON.parse(maskIp(stdout)) as ConfigSections[K]
 }
 
 export const HOTTODAY = process.env.HOTTODAY_DIR ?? "/srv/projects/hotToday"

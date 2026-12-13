@@ -11,6 +11,7 @@ import {
   done,
   failed,
   failure,
+  getConfig,
   getProxyStats,
   getT,
   HOTTODAY,
@@ -506,4 +507,9 @@ export async function editSubscription(form: FormData): Promise<Reply> {
   } catch (e) {
     return failed(t(`Failed: ${lastLine(e)}`, `没做成：${lastLine(e)}`))
   }
+}
+
+export async function loadProxyUsage() {
+  await requireUser()
+  return (await getConfig("usage")).usage
 }

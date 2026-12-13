@@ -262,17 +262,23 @@ CHAT_TOOLS = [{"type": "function", "function": {
                    "required": ["key"]}}}] + [t for t in TOOLS if t["function"]["name"] != "finish"]
 
 
-def chat_prompt(cur):
+def chat_prompt(cur, target=None):
     """对话的系统提示词: 每条消息都按现在的源和它们最近一次的结果重新写"""
-    specs, errors = plugins.load_sources(import_entries=False)
-    cur.execute("SELECT DISTINCT ON (source) source, status, items FROM ops.run ORDER BY source, round_at DESC")
+    if target:
+        specs, errors = plugins.load_sources(import_entries=False, folders=[plugins.SOURCES_DIR / target])
+        cur.execute("SELECT source, status, items FROM ops.run WHERE source = %s ORDER BY round_at DESC LIMIT 1",
+                    (target,))
+    else:
+        specs, errors = plugins.load_sources(import_entries=False)
+        cur.execute("SELECT DISTINCT ON (source) source, status, items FROM ops.run ORDER BY source, round_at DESC")
     last = {key: f"{status}" + (f" {items}条" if items is not None else "") for key, status, items in cur.fetchall()}
     lines = [f"{s['key']} {s['name']} {s['fetch']['type']}" + (f" proxy={s['proxy']}" if s["proxy"] != "none" else "")
              + (f" 停用: {s.get('disabled_reason')}" if not s["enabled"] else f" {last.get(s['key'], '还没跑过')}")
              for s in specs] + [f"{key} source.yaml 读不出来: {error[:100]}" for key, error in errors.items()]
     values = {"sources": "\n".join(lines), "patches": S["max_patches"], "fetches": S["max_fetches"],
               "doc": plugins.__doc__.strip()}
-    return re.sub(r"\{(sources|patches|fetches|doc)\}", lambda m: str(values[m[1]]), CHAT_SYSTEM)
+    prompt = re.sub(r"\{(sources|patches|fetches|doc)\}", lambda m: str(values[m[1]]), CHAT_SYSTEM)
+    return prompt + (f"\n本对话只允许处理已有源 {target}，先用 open_source 打开它，不能换源或新建源。" if target else "")
 
 # 沙箱里跑的脚本: 记下 curl_cffi / requests / httpx 的每个请求和响应, 按 source.yaml 抓一次, 结果写到 stdout 最后一行
 CHILD = r'''
@@ -1185,8 +1191,12 @@ class Chat(Agent):
         self.tokens = self.patches = self.fetches = 0
         self.best, self.captures, self.seen, self.done = None, [], {}, None
         self.key, self.known = None, []
-        cur.execute("SELECT state, source, messages, tokens FROM ops.chat WHERE id = %s", (chat_id,))
-        self.state, key, self.stored, self.base = cur.fetchone() or (None, None, [], 0)
+        # 第一个用户事件的 target 是整段对话的范围。source 仍表示上次实际打开的源。
+        cur.execute("SELECT state, source, messages, tokens, events->0->>'target' FROM ops.chat WHERE id = %s",
+                    (chat_id,))
+        self.state, key, self.stored, self.base, self.target = cur.fetchone() or (None, None, [], 0, None)
+        if self.target and key != self.target:
+            key = None
         if key:  # 上一条消息打开的源, 文件重新读 (可能刚应用过)
             self.load(key, self.spec_of(key)[0])
 
@@ -1201,8 +1211,9 @@ class Chat(Agent):
             return None, f"source.yaml 读不出来: {err}"
 
     def run(self):
-        messages = [{"role": "system", "content": chat_prompt(self.cur)}] + self.stored
+        messages = [{"role": "system", "content": ""}] + self.stored
         try:
+            messages[0]["content"] = chat_prompt(self.cur, self.target)
             for turn in range(S["max_turns"]):
                 final = turn == S["max_turns"] - 1 or time.time() > self.until - 90 or self.tokens > S["max_tokens"]
                 ask = messages + [{"role": "user", "content": CHAT_FINAL}] if final else messages
@@ -1250,6 +1261,8 @@ class Chat(Agent):
         """打开一个源 (停用的、还不存在的都行), 现在的代码能试抓就试抓一次"""
         if not re.fullmatch(r"[a-z0-9_]{1,40}", key):
             return "key 只能用小写字母、数字和下划线, 最多 40 个字符"
+        if self.target and (key != self.target or not (plugins.SOURCES_DIR / key).is_dir()):
+            return f"这个对话只能打开已有的 {self.target} 源，不能切换或新建源"
         spec, error = self.spec_of(key)
         if not (plugins.SOURCES_DIR / key).is_dir():
             # 源表和目录同名: 别的表 (清洗、向量化用的) 的名字不能拿来建源
@@ -1463,12 +1476,18 @@ def revert(cur, task_id, by):
     return True, f"sources/{task['source']}/ 已改回应用之前"
 
 
-def say(cur, chat_id, text, by):
+def say(cur, chat_id, text, by, target=None):
     """人在运维页发一条消息, chat_id 是 None 就开新对话; 返回对话 id。模型还在回上一条时不收 (返回 None),
     过了 deadline 还没回完的算中断了: chat() 最晚在 until 之后 4 分钟放弃"""
     now = int(time.time())
     deadline = now + S["task_minutes"] * 60 + 300
-    event, message = Json([{"ts": now, "kind": "user", "by": by, "text": text}]), Json([{"role": "user", "content": text}])
+    entry = {"ts": now, "kind": "user", "by": by, "text": text}
+    if target is not None:
+        if (chat_id is not None or not re.fullmatch(r"[a-z0-9_]{1,40}", target)
+                or not (plugins.SOURCES_DIR / target).is_dir()):
+            raise ValueError("只能在新对话里选择一个已有的源")
+        entry["target"] = target
+    event, message = Json([entry]), Json([{"role": "user", "content": text}])
     if chat_id is None:
         cur.execute("INSERT INTO ops.chat (title, created_by, state, deadline, messages, events, model, created_at, "
                     "updated_at) VALUES (%s, %s, 'thinking', %s, %s, %s, %s, %s, %s) RETURNING id",
@@ -1523,8 +1542,11 @@ def main():
                                             "say", "chat", "apply-chat"])
     parser.add_argument("target", nargs="?", help="run 给源的 key, settings 给 JSON, say 给对话 id 或 new, 其他给任务或对话 id")
     parser.add_argument("--by", default="cli")
+    parser.add_argument("--source", help="say new 的目标源, 后续消息也只能处理这个源")
     parser.add_argument("--text", help="say 的消息 (写成 --text=…, 以 - 开头的消息也不会当成参数)")
     args = parser.parse_args()
+    if args.source is not None and (args.command != "say" or args.target != "new"):
+        parser.error("--source 只能用于 say new")
     if not re.fullmatch(r"[\w.-]{1,40}", args.by):
         sys.exit("--by 只能是字母数字")
     cur = connect()
@@ -1569,7 +1591,10 @@ def main():
         text = (args.text or "").strip()
         if not 0 < len(text) <= 4000 or not (args.target == "new" or (args.target or "").isdigit()):
             sys.exit("要给对话 id (或 new) 和 1 到 4000 字的消息")
-        chat_id = say(cur, None if args.target == "new" else int(args.target), text, args.by)
+        try:
+            chat_id = say(cur, None if args.target == "new" else int(args.target), text, args.by, args.source)
+        except ValueError as err:
+            sys.exit(str(err))
         if not chat_id:
             sys.exit("AI 还在回上一条, 等它回完再发")
         print(f"对话 {chat_id}")

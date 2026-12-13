@@ -82,6 +82,15 @@ Open **Overview → Database capacity** or visit `/status#capacity`. Sampling is
 - **Proxy configuration:** `SUBPOOL_CONF` supplies the proxy pool's editable settings and subscriptions. Saving requires file permissions and permission to restart the configured `subpool` systemd service. Authenticated administrators can view complete subscription URLs, including their tokens.
 - **Sandbox:** repair analysis uses an unprivileged account and OS-level network isolation. Configure the firewall and sandbox proxy described in `repair.py` before enabling browser/external-program tools; the worker checks whether the isolation is active.
 
+## Source navigation and live updates
+
+- Source details show 24 runs per page. The page selector jumps directly to older runs. Legacy links such as `?runs=192` open page 8, which contains the 192nd run.
+- Config lists 20 sources per page in key order. Search matches directory names before the crawler opens manifests for the requested page. **Show sources using proxies** reads the full catalog on demand. Only the AI repair settings tab requests the model list.
+- Choose a source in a new AI agent chat or open **Ask AI** on its detail page. Choose Diagnose, Fix or Optimize. Follow-ups stay with that source and applying changes still requires approval. Start another chat to switch sources. Leave the selection empty to ask general questions or add sources.
+- Overview, Sources and source details subscribe to the authenticated `/api/source-events` stream. The server checks run and repair progress every three seconds, sharing checks across tabs in the same process. Clients fetch fresh page data on changes, pause hidden tabs and fall back to 30-second checks on connection errors.
+
+Deploy the matching `task.py`, `plugins.py` and `repair.py` to the crawler container before rebuilding and restarting the console. No database migration is needed. Disable proxy buffering and caching for the stream and set the read timeout above the 15-second heartbeat. The handler sends `X-Accel-Buffering: no`.
+
 ## Authentication and reverse proxy
 
 There is one account configured by `AUTH_USER`, `AUTH_PASSWORD_HASH` and `AUTH_SECRET`, with no registration flow. Middleware, console pages and database reads all check authentication. Changing the password hash or session secret invalidates existing sessions.
@@ -104,6 +113,7 @@ Point your process manager or `hottoday-ops` systemd service at this directory a
 ```bash
 pnpm test:auth
 pnpm test:storage
+pnpm test:sources
 pnpm typecheck
 pnpm lint
 ```

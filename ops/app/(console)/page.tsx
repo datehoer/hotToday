@@ -8,7 +8,8 @@ import {
 } from "@remixicon/react"
 import Link from "next/link"
 
-import { AutoRefresh, RoundBars, StackBars } from "@/components/ops-client"
+import { LiveSources } from "@/components/live-sources"
+import { RoundBars, StackBars } from "@/components/ops-client"
 import {
   BarList,
   PageHeader,
@@ -44,12 +45,14 @@ const ICONS: Partial<Record<Cause, typeof RiPlugLine>> = {
 
 export default async function Overview() {
   const t = await getT()
-  const { latest, running, progress, rounds, sources } = await getBoard()
+  const { latest, running, progress, rounds, sources, versionFor } =
+    await getBoard()
   if (!latest) {
     return (
       <>
         <PageHeader crumbs={[[t("Overview", "概况")]]} />
         <p className="p-6 text-muted-foreground">
+          <LiveSources version={versionFor()} />{" "}
           {t(
             "No rounds recorded yet. Data shows up here after task.py's next hourly run.",
             "还没有运行记录。task.py 下一次整点运行后这里就有数据了。"
@@ -85,12 +88,12 @@ export default async function Overview() {
         crumbs={[[t("Ops", "运维"), "/"], [t("Overview", "概况")]]}
         updated={latest.finished_at}
       />
-      {running && <AutoRefresh seconds={15} />}
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle
           title={t("Overview", "概况")}
           aside={
             <div className="flex flex-wrap gap-3 text-sm text-muted-foreground">
+              <LiveSources version={versionFor()} />
               <Link
                 href="/status#storage"
                 prefetch={false}

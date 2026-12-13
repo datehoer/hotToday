@@ -83,13 +83,16 @@ def redact(text, limit=500):
     return text[:limit]
 
 
-def load_sources(import_entries=True):
-    """读全部 sources/*/source.yaml, 返回 (specs, errors), errors 是 {目录名: 错误说明}。
+def source_folders():
+    return [folder for folder in sorted(SOURCES_DIR.iterdir())
+            if folder.is_dir() and not folder.name.startswith((".", "_"))]
+
+
+def load_sources(import_entries=True, *, folders=None):
+    """读指定目录或全部 sources/*/source.yaml, 返回 (specs, errors), errors 是 {目录名: 错误说明}。
     import_entries=False 时不导入 python 源的模块 (清洗只要 extract)"""
     specs, errors = [], {}
-    for folder in sorted(SOURCES_DIR.iterdir()):
-        if not folder.is_dir() or folder.name.startswith((".", "_")):
-            continue
+    for folder in source_folders() if folders is None else folders:
         try:
             specs.append(_load(folder, import_entries))
         except Exception as err:

@@ -9,6 +9,7 @@ import {
   SourceStatus,
   Spark,
 } from "@/components/ops"
+import { LiveSources } from "@/components/live-sources"
 import { Card } from "@/components/ui/card"
 import {
   Table,
@@ -50,10 +51,18 @@ export default async function Sources({
 }: {
   searchParams: Promise<{ f?: string; q?: string }>
 }) {
-  const { f, q = "" } = await searchParams
+  const { f, q: search } = await searchParams
+  const q = typeof search === "string" ? search : ""
   const t = await getT()
-  const filter: Filter = f && f in FILTERS ? (f as Filter) : "all"
-  const { latest, sources } = await getBoard()
+  const filter: Filter =
+    typeof f === "string" && Object.hasOwn(FILTERS, f) ? (f as Filter) : "all"
+  const {
+    latest,
+    running,
+    progress,
+    liveSources: sources,
+    versionFor,
+  } = await getBoard()
   const needle = q.trim().toLowerCase()
   const rows = sources
     .filter(FILTERS[filter][1])
@@ -74,10 +83,26 @@ export default async function Sources({
     <>
       <PageHeader
         crumbs={[[t("Ops", "运维"), "/"], [t("Sources", "源")]]}
-        updated={latest?.finished_at}
+        updated={
+          running
+            ? Math.max(
+                running.started_at,
+                ...progress.map((r) => r.finished_at)
+              )
+            : latest?.finished_at
+        }
       />
       <div className="flex flex-col gap-5 p-4 md:p-6">
-        <PageTitle title={t("Sources", "源")} />
+        <PageTitle
+          title={t("Sources", "源")}
+          aside={<LiveSources version={versionFor()} />}
+        >
+          {running &&
+            t(
+              `${progress.length} / ${running.sources} complete · Pending sources show their last result`,
+              `本轮已完成 ${progress.length} / ${running.sources}，等待中的源显示上次结果`
+            )}
+        </PageTitle>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <PillNav
             items={(Object.keys(FILTERS) as Filter[]).map((key) => ({
@@ -144,6 +169,11 @@ export default async function Sources({
                   </TableCell>
                   <TableCell>
                     <SourceStatus source={s} />
+                    {running && s.run.round_at !== running.started_at && (
+                      <span className="ml-2 text-xs text-muted-foreground">
+                        {t("Pending", "等待中")}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell className="hidden md:table-cell">
                     {s.run.status !== "disabled" && (

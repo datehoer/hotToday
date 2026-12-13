@@ -18,6 +18,7 @@ import {
   PageHeader,
   PageTitle,
   PatchDiff,
+  STATUS,
 } from "@/components/ops"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -32,6 +33,8 @@ import {
 } from "@/components/ui/card"
 import { Spinner } from "@/components/ui/spinner"
 import {
+  fixed,
+  getBoard,
   getChat,
   getChats,
   getT,
@@ -53,15 +56,27 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function Agent({
   searchParams,
 }: {
-  searchParams: Promise<{ c?: string }>
+  searchParams: Promise<{ c?: string; source?: string }>
 }) {
-  const { c } = await searchParams
+  const { c, source } = await searchParams
   const t = await getT()
   const id = /^\d+$/.test(c ?? "") ? Number(c) : null
-  const [chats, chat] = await Promise.all([
+  const [chats, chat, board] = await Promise.all([
     getChats(50),
     id ? getChat(id) : null,
+    id ? null : getBoard(),
   ])
+  const sources = (board?.liveSources ?? [])
+    .filter((s) => /^[a-z0-9_]{1,40}$/.test(s.id))
+    .map((s) => ({
+      key: s.id,
+      name: s.name,
+      status: s.low
+        ? t("Low count", "条数偏低")
+        : t(...STATUS[fixed(s) ? "ok" : s.run.status]),
+    }))
+    .sort((a, b) => a.key.localeCompare(b.key))
+  const target = sources.find((s) => s.key === source)?.key
   // A chat fills the window at every width, the new-chat view from lg up, and each pane scrolls
   // inside; on phones the new-chat card and the list stack at their own height.
   const fill = id ? "min-h-0 grow basis-0" : "lg:min-h-0 lg:grow lg:basis-0"
@@ -101,7 +116,10 @@ export default async function Agent({
                       {t("New chat", "新对话")}
                     </CardTitle>
                     <ChatComposer
+                      key={target ?? "general"}
                       id={null}
+                      sources={sources}
+                      initialSource={target}
                       busy={false}
                       examples={[
                         t(
@@ -250,6 +268,14 @@ async function Thread({
           <ChatBadge chat={c} />
         </CardTitle>
         <CardDescription className="tabular-nums">
+          {c.events[0]?.target && (
+            <Link
+              href={`/sources/${c.events[0].target}`}
+              className="mr-2 font-mono hover:underline"
+            >
+              {c.events[0].target}
+            </Link>
+          )}
           {[
             c.created_by,
             t.time(c.created_at),

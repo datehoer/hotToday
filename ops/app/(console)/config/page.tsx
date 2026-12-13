@@ -1,4 +1,8 @@
-import { RiArrowRightSLine, RiErrorWarningLine } from "@remixicon/react"
+import {
+  RiArrowRightSLine,
+  RiErrorWarningLine,
+  RiSearchLine,
+} from "@remixicon/react"
 import type { Metadata } from "next"
 import Link from "next/link"
 
@@ -8,6 +12,8 @@ import {
   Subscriptions,
   type SubscriptionRow,
 } from "@/components/ops-client"
+import { Pagination } from "@/components/pagination"
+import { ProxyUsageList } from "@/components/proxy-usage"
 import { PageHeader, PageTitle, PillNav } from "@/components/ops"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
@@ -34,10 +40,11 @@ import {
   statsName,
   SUBPOOL_FIELDS,
   SUBPOOL_STRATEGIES,
-  type SourceConfig,
+  type ConfigPage,
   type SpiderConfig,
 } from "@/lib/ops"
-import { count, type Translate } from "@/lib/i18n"
+import { CONFIG_PAGE_SIZE, pageNumber } from "@/lib/pagination"
+import { type Translate } from "@/lib/i18n"
 
 export async function generateMetadata(): Promise<Metadata> {
   const t = await getT()
@@ -61,23 +68,25 @@ const RULE_NAMES: Record<string, string> = {
   fetch_error: "Can't connect",
 }
 
-// Broken source.yaml first, then enabled, then disabled.
-const rank = (s: SourceConfig) => (s.error ? 0 : s.enabled ? 1 : 2)
-
 export default async function Config({
   searchParams,
 }: {
-  searchParams: Promise<{ tab?: string }>
+  searchParams: Promise<{ tab?: string; page?: string; q?: string }>
 }) {
-  const asked = (await searchParams).tab ?? ""
+  const { tab: asked = "", page, q } = await searchParams
+  const search =
+    typeof q === "string" ? q.trim().toLowerCase().slice(0, 64) : ""
   const t = await getT()
-  const tab: Tab = asked in TABS ? (asked as Tab) : "sources"
-  let config: SpiderConfig | null = null
+  const tab: Tab =
+    typeof asked === "string" && Object.hasOwn(TABS, asked)
+      ? (asked as Tab)
+      : "sources"
+  let config: ConfigPage | SpiderConfig | null = null
   let error = ""
   // The subpool tab reads its own file; the other two need the spider container.
   if (tab !== "subpool")
     try {
-      config = await getConfig()
+      config = await getConfig(tab, pageNumber(page), search)
     } catch (e) {
       const err = e as { stderr?: string; message?: string }
       error = (err.stderr || err.message || "").trim().split("\n").at(-1) ?? ""
@@ -92,7 +101,10 @@ export default async function Config({
           items={(Object.keys(TABS) as Tab[]).map((key) => ({
             href: key === "sources" ? "/config" : `/config?tab=${key}`,
             label: t(...TABS[key]),
-            count: key === "sources" ? config?.sources.length : undefined,
+            count:
+              key === "sources" && config && "total" in config
+                ? config.total
+                : undefined,
             active: tab === key,
           }))}
         />
@@ -111,8 +123,8 @@ export default async function Config({
               )}
             </AlertDescription>
           </Alert>
-        ) : tab === "sources" ? (
-          <Sources t={t} config={config} />
+        ) : "sources" in config ? (
+          <Sources t={t} config={config} search={search} />
         ) : (
           <Repair t={t} repair={config.repair} />
         )}
@@ -121,11 +133,21 @@ export default async function Config({
   )
 }
 
-function Sources({ t, config }: { t: Translate; config: SpiderConfig }) {
-  const { sources, proxies } = config
-  const rows = sources.toSorted(
-    (a, b) => rank(a) - rank(b) || a.key.localeCompare(b.key)
-  )
+function Sources({
+  t,
+  config,
+  search,
+}: {
+  t: Translate
+  config: ConfigPage
+  search: string
+}) {
+  const { sources: rows, proxies, page, matches } = config
+  const href = (n: number) =>
+    `/config?${new URLSearchParams({
+      page: String(n),
+      ...(search && { q: search }),
+    })}#sources`
 
   return (
     <>
@@ -134,44 +156,24 @@ function Sources({ t, config }: { t: Translate; config: SpiderConfig }) {
           <CardTitle>{t("Proxies", "代理")}</CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col gap-3 text-sm">
-          {Object.entries(proxies).map(([name, url]) => {
-            const users = sources.filter((s) => s.proxy === name)
-            return (
-              <div key={name} className="flex flex-col gap-1">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-medium">{name}</span>
-                  <span className="font-mono text-xs text-muted-foreground">
-                    {url}
-                  </span>
-                  <Link
-                    href="/status"
-                    className="ml-auto inline-flex items-center text-xs text-muted-foreground hover:text-foreground"
-                  >
-                    {t("Live status", "实时状态")}
-                    <RiArrowRightSLine className="size-4" />
-                  </Link>
-                </div>
-                <span className="text-muted-foreground">
-                  {t(
-                    `Used by ${count(users.length, "source")}: `,
-                    `${users.length} 个源用它：`
-                  )}
-                  {users.map((s, i) => (
-                    <span key={s.key}>
-                      {i > 0 && t(", ", "、")}
-                      <Link
-                        href={`/sources/${s.key}`}
-                        className="hover:underline"
-                      >
-                        {s.name}
-                      </Link>
-                      {!s.enabled && t(" (disabled)", "（停用）")}
-                    </span>
-                  ))}
+          {Object.entries(proxies).map(([name, url]) => (
+            <div key={name} className="flex flex-col gap-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-medium">{name}</span>
+                <span className="font-mono text-xs text-muted-foreground">
+                  {url}
                 </span>
+                <Link
+                  href="/status"
+                  className="ml-auto inline-flex items-center text-xs text-muted-foreground hover:text-foreground"
+                >
+                  {t("Live status", "实时状态")}
+                  <RiArrowRightSLine className="size-4" />
+                </Link>
               </div>
-            )
-          })}
+            </div>
+          ))}
+          {Object.keys(proxies).length > 0 && <ProxyUsageList />}
           {!Object.keys(proxies).length && (
             <span className="text-muted-foreground">
               {t("No proxies configured", "没有配置代理")}
@@ -180,7 +182,23 @@ function Sources({ t, config }: { t: Translate; config: SpiderConfig }) {
         </CardContent>
       </Card>
 
-      <Card className="py-2">
+      <Card id="sources" className="scroll-mt-4 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-4 pt-3 sm:px-6">
+          <CardTitle>{t("Sources", "源")}</CardTitle>
+          <form action="/config#sources" className="relative w-full sm:w-64">
+            <RiSearchLine className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+            <input
+              type="search"
+              key={search}
+              name="q"
+              defaultValue={search}
+              maxLength={64}
+              aria-label={t("Search by source key", "按源标识搜索")}
+              placeholder={t("Search by source key", "按源标识搜索")}
+              className="h-9 w-full rounded-3xl bg-input/50 pr-3 pl-9 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+            />
+          </form>
+        </div>
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
@@ -264,8 +282,31 @@ function Sources({ t, config }: { t: Translate; config: SpiderConfig }) {
                 </TableCell>
               </TableRow>
             ))}
+            {!rows.length && (
+              <TableRow>
+                <TableCell
+                  colSpan={7}
+                  className="py-10 text-center text-muted-foreground"
+                >
+                  {t("No sources found", "找不到符合条件的源")}{" "}
+                  {search && (
+                    <Link href="/config#sources" className="underline">
+                      {t("Clear search", "清除搜索")}
+                    </Link>
+                  )}
+                </TableCell>
+              </TableRow>
+            )}
           </TableBody>
         </Table>
+        <Pagination
+          t={t}
+          label={t("Sources", "源")}
+          page={page}
+          total={matches}
+          size={CONFIG_PAGE_SIZE}
+          href={href}
+        />
       </Card>
     </>
   )
