@@ -93,6 +93,7 @@ export default async function Repairs({
             )}
         </PageTitle>
         <PillNav
+          label={t("Filter repairs", "筛选修复任务")}
           items={(Object.keys(FILTERS) as Filter[]).map((f) => ({
             href: href(f),
             label: t(...FILTERS[f][0]),

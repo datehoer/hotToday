@@ -85,7 +85,7 @@ export default async function RoundDetail({ params }: Props) {
           <CardHeader className="pt-4">
             <CardTitle>{t("Per source", "各源结果")}</CardTitle>
           </CardHeader>
-          <Table>
+          <Table aria-label={t("Per source", "各源结果")}>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4 sm:pl-6">

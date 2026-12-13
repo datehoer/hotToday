@@ -54,7 +54,7 @@ function Health({
   if (tone === "ok") return <Badge variant="outline">{children}</Badge>
   if (tone === "bad") return <Badge variant="destructive">{children}</Badge>
   return (
-    <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+    <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
       {children}
     </Badge>
   )
@@ -441,7 +441,7 @@ function Proxy({
             </Link>
           </CardAction>
         </CardHeader>
-        <Table>
+        <Table aria-label={t("Subscriptions", "订阅")}>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4 sm:pl-6">

@@ -52,7 +52,7 @@ export async function StatusBadge({
   const t = await getT()
   if (low)
     return (
-      <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+      <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
         {t("Low count", "条数偏低")}
       </Badge>
     )
@@ -69,7 +69,7 @@ export async function SourceStatus({ source: s }: { source: Source }) {
   const t = await getT()
   const v = fixed(s)
   return (
-    <span className="inline-flex flex-wrap items-center gap-1.5">
+    <span className="inline-flex max-w-full flex-wrap items-center gap-1.5 [&_[data-slot=badge]]:h-auto [&_[data-slot=badge]]:max-w-full [&_[data-slot=badge]]:whitespace-normal">
       {v ? (
         <Badge
           className="bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
@@ -157,8 +157,10 @@ export function Facts({ rows }: { rows: [string, React.ReactNode][] }) {
 
 /** Pill-shaped links that switch a server-rendered view (?f=, ?tab=…). */
 export function PillNav({
+  label,
   items,
 }: {
+  label: string
   items: {
     href: string | { pathname: string; query: Record<string, string> }
     label: string
@@ -167,14 +169,18 @@ export function PillNav({
   }[]
 }) {
   return (
-    <nav className="inline-flex h-9 w-fit items-center rounded-3xl bg-muted p-1 text-sm">
+    <nav
+      aria-label={label}
+      className="inline-flex w-fit max-w-full flex-wrap items-center gap-y-1 rounded-2xl bg-muted p-1 text-sm"
+    >
       {items.map((it) => (
         <Link
           key={it.label}
           href={it.href}
           scroll={false}
+          aria-current={it.active ? "page" : undefined}
           data-active={it.active || undefined}
-          className="inline-flex h-full items-center gap-1.5 rounded-lg px-3 font-medium text-foreground/60 transition-colors hover:text-foreground data-active:bg-background data-active:text-foreground data-active:shadow-sm"
+          className="inline-flex min-h-8 items-center gap-1.5 rounded-lg px-2 font-medium text-muted-foreground transition-colors hover:text-foreground sm:px-3 data-active:bg-background data-active:text-foreground data-active:shadow-sm"
         >
           {it.label}
           {it.count != null && (
@@ -240,12 +246,18 @@ export async function PageHeader({
   const t = await getT()
   return (
     <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
-      <SidebarTrigger className="-ml-1" />
+      <SidebarTrigger
+        aria-label={t("Toggle navigation", "展开或收起导航")}
+        className="-ml-1"
+      />
       <Separator
         orientation="vertical"
         className="mr-1 data-vertical:h-4 data-vertical:self-auto"
       />
-      <Breadcrumb className="min-w-0 flex-1">
+      <Breadcrumb
+        aria-label={t("Breadcrumb", "当前位置")}
+        className="min-w-0 flex-1"
+      >
         <BreadcrumbList>
           {crumbs.map(([label, href], i) => (
             <Fragment key={label}>
@@ -316,7 +328,7 @@ export function PageTitle({
   return (
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div className="flex min-w-0 flex-col gap-1">
-        <h1 className="flex items-center gap-2.5 text-2xl font-semibold">
+        <h1 className="flex flex-wrap items-center gap-2.5 text-2xl font-semibold wrap-anywhere">
           {title}
         </h1>
         {children && (
@@ -645,7 +657,7 @@ export async function RoundParts({
 export async function RepairBadge({ state }: { state: RepairState }) {
   const t = await getT()
   const tone: Partial<Record<RepairState, string>> = {
-    awaiting_review: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+    awaiting_review: "bg-amber-500/15 text-amber-800 dark:text-amber-400",
     resolved: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400",
   }
   const variant =
@@ -830,7 +842,12 @@ export async function PatchDiff({
       <summary className="cursor-pointer font-medium">
         {t("Patch", "补丁")}
       </summary>
-      <pre className="mt-2 max-h-[480px] w-0 min-w-full overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5">
+      <pre
+        tabIndex={0}
+        role="region"
+        aria-label={t("Patch", "补丁")}
+        className="mt-2 max-h-[480px] w-0 min-w-full overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5"
+      >
         <span className="block w-max min-w-full">
           {diff.split("\n").map((line, i) => (
             <span

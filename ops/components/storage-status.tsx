@@ -32,7 +32,7 @@ function Section({
       <h3 className="flex items-center gap-2 font-medium">
         {title}
         {warning && (
-          <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+          <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
             {t("Check", "需检查")}
           </Badge>
         )}

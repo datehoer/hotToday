@@ -45,7 +45,7 @@ export default async function Runs({
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle title={t("Rounds", "运行")} />
         <Card className="py-2">
-          <Table>
+          <Table aria-label={t("Rounds", "运行记录")}>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4 sm:pl-6">

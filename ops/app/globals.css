@@ -62,10 +62,10 @@
   --secondary: oklch(0.967 0.001 286.375);
   --secondary-foreground: oklch(0.21 0.006 285.885);
   --muted: oklch(0.97 0.001 106.424);
-  --muted-foreground: oklch(0.553 0.013 58.071);
+  --muted-foreground: oklch(0.50 0.013 58.071);
   --accent: oklch(0.97 0.001 106.424);
   --accent-foreground: oklch(0.216 0.006 56.043);
-  --destructive: oklch(0.577 0.245 27.325);
+  --destructive: oklch(0.505 0.213 27.518);
   --border: oklch(0.923 0.003 48.717);
   --input: oklch(0.923 0.003 48.717);
   --ring: oklch(0.709 0.01 56.259);
@@ -100,7 +100,7 @@
   --muted-foreground: oklch(0.709 0.01 56.259);
   --accent: oklch(0.268 0.007 34.298);
   --accent-foreground: oklch(0.985 0.001 106.423);
-  --destructive: oklch(0.704 0.191 22.216);
+  --destructive: oklch(0.808 0.114 19.571);
   --border: oklch(1 0 0 / 10%);
   --input: oklch(1 0 0 / 15%);
   --ring: oklch(0.553 0.013 58.071);
@@ -145,9 +145,29 @@
 /* The bar under the header while a page loads (PageSkeleton). */
 @keyframes loading-bar {
   from {
-    left: -33%;
+    transform: translateX(-100%);
   }
   to {
-    left: 100%;
+    transform: translateX(300%);
+  }
+}
+
+/* Keep focus visible on links and controls, including inside clipped cards. */
+:focus-visible {
+  outline: 2px solid var(--chart-4);
+  outline-offset: 2px;
+}
+.dark :focus-visible {
+  outline-color: var(--chart-1);
+}
+[data-slot="table-container"]:focus-visible,
+pre:focus-visible {
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-slot="sidebar-gap"], [data-slot="sidebar-container"],
+  [data-slot="sidebar"], [data-slot="sheet-overlay"] {
+    transition: none;
   }
 }

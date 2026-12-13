@@ -235,7 +235,7 @@ export default async function SourceDetail({ params, searchParams }: Props) {
           </Alert>
         )}
         {s.low && (
-          <Alert className="border-amber-600/15 bg-amber-500/5 text-amber-700 dark:text-amber-400">
+          <Alert className="border-amber-600/15 bg-amber-500/5 text-amber-800 dark:text-amber-400">
             <RiInbox2Line />
             <AlertTitle>
               {t(
@@ -388,7 +388,7 @@ export default async function SourceDetail({ params, searchParams }: Props) {
               />
             </CardAction>
           </CardHeader>
-          <Table>
+          <Table aria-label={t("Run history", "运行记录")}>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4 sm:pl-6">
@@ -474,7 +474,12 @@ export default async function SourceDetail({ params, searchParams }: Props) {
                       )}
                     </span>
                   </summary>
-                  <pre className="mt-2 max-h-[560px] w-0 min-w-full overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5">
+                  <pre
+                    tabIndex={0}
+                    role="region"
+                    aria-label={f.name}
+                    className="mt-2 max-h-[560px] w-0 min-w-full overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5"
+                  >
                     {f.text}
                   </pre>
                 </details>

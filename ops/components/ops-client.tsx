@@ -67,7 +67,7 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
+import { Card, CardContent, CardHeader } from "@/components/ui/card"
 import {
   ChartContainer,
   ChartLegend,
@@ -190,7 +190,7 @@ export function AppSidebar({
   const path = usePathname()
   const { setOpenMobile } = useSidebar()
   return (
-    <Sidebar variant="inset">
+    <Sidebar variant="inset" label={t("Main navigation", "主导航")}>
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
@@ -213,6 +213,13 @@ export function AppSidebar({
               <SidebarMenuItem key={href}>
                 <SidebarMenuButton
                   isActive={href === "/" ? path === "/" : path.startsWith(href)}
+                  aria-current={
+                    path === href
+                      ? "page"
+                      : path.startsWith(href + "/")
+                        ? "location"
+                        : undefined
+                  }
                   render={
                     <Link href={href} onClick={() => setOpenMobile(false)} />
                   }
@@ -354,7 +361,8 @@ export function RoundBars({
           tickLine={false}
           axisLine={false}
           tickMargin={6}
-          interval={0}
+          interval="preserveStartEnd"
+          minTickGap={8}
           fontSize={11}
         />
         <YAxis
@@ -501,7 +509,8 @@ export function StackBars({
           tickLine={false}
           axisLine={false}
           tickMargin={6}
-          interval={0}
+          interval="preserveStartEnd"
+          minTickGap={8}
           fontSize={11}
         />
         <YAxis
@@ -776,7 +785,7 @@ export function LoadingBar() {
       aria-label={t("Loading", "加载中")}
       className="relative -mt-px h-0.5 overflow-hidden"
     >
-      <i className="absolute inset-y-0 w-1/3 animate-loading-bar rounded-full bg-primary motion-reduce:animate-none" />
+      <i className="absolute inset-y-0 left-0 w-1/3 animate-loading-bar rounded-full bg-primary motion-reduce:animate-none" />
     </div>
   )
 }
@@ -799,9 +808,9 @@ export function LoginForm({ next }: { next: string }) {
         <span className="mx-auto flex size-10 items-center justify-center rounded-full bg-primary text-primary-foreground">
           <RiFireFill className="size-5" />
         </span>
-        <CardTitle className="text-lg">
+        <h1 className="text-lg font-medium">
           {t("hotToday crawler ops", "hotToday 爬虫运维")}
-        </CardTitle>
+        </h1>
       </CardHeader>
       <CardContent>
         <form action={action} className="flex flex-col gap-4">
@@ -1766,7 +1775,7 @@ export function Subscriptions({
   }
   return (
     <>
-      <Table>
+      <Table aria-label={t("Manage subscriptions", "管理订阅")}>
         <TableHeader>
           <TableRow className="hover:bg-transparent">
             <TableHead className="pl-4 sm:pl-6">
@@ -1802,7 +1811,7 @@ export function Subscriptions({
             ) : checking ? (
               <Badge variant="secondary">{t("Checking", "检测中")}</Badge>
             ) : (
-              <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+              <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
                 {t("No available node", "没有可用节点")}
               </Badge>
             )

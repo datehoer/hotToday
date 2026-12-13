@@ -43,6 +43,11 @@ const ICONS: Partial<Record<Cause, typeof RiPlugLine>> = {
   timeout: RiTimeLine,
 }
 
+export async function generateMetadata() {
+  const t = await getT()
+  return { title: t("Overview", "概况") }
+}
+
 export default async function Overview() {
   const t = await getT()
   const { latest, running, progress, rounds, sources, versionFor } =
@@ -51,6 +56,9 @@ export default async function Overview() {
     return (
       <>
         <PageHeader crumbs={[[t("Overview", "概况")]]} />
+        <h1 className="px-6 pt-6 text-2xl font-semibold">
+          {t("Overview", "概况")}
+        </h1>
         <p className="p-6 text-muted-foreground">
           <LiveSources version={versionFor()} />{" "}
           {t(
@@ -287,7 +295,7 @@ export default async function Overview() {
                     <span className="flex-1 font-medium">
                       {t("Low count", "条数偏低")}
                     </span>
-                    <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+                    <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
                       {t(count(low.length, "source"), `${low.length} 个源`)}
                     </Badge>
                   </div>

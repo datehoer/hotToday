@@ -165,7 +165,7 @@ async function ChatBadge({
     return <Badge variant="destructive">{t("Interrupted", "中断了")}</Badge>
   if (proposal === "pending")
     return (
-      <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400">
+      <Badge className="bg-amber-500/15 text-amber-800 dark:text-amber-400">
         {t("Change to apply", "有改动待应用")}
       </Badge>
     )

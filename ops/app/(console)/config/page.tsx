@@ -98,6 +98,7 @@ export default async function Config({
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle title={t("Config", "配置")} />
         <PillNav
+          label={t("Configuration sections", "配置分区")}
           items={(Object.keys(TABS) as Tab[]).map((key) => ({
             href: key === "sources" ? "/config" : `/config?tab=${key}`,
             label: t(...TABS[key]),
@@ -195,11 +196,11 @@ function Sources({
               maxLength={64}
               aria-label={t("Search by source key", "按源标识搜索")}
               placeholder={t("Search by source key", "按源标识搜索")}
-              className="h-9 w-full rounded-3xl bg-input/50 pr-3 pl-9 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/30"
+              className="h-9 w-full rounded-3xl bg-input/50 pr-3 pl-9 text-base outline-none focus-visible:ring-3 focus-visible:ring-ring/30 md:text-sm"
             />
           </form>
         </div>
-        <Table>
+        <Table aria-label={t("Source configuration", "源配置")}>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4 sm:pl-6">
@@ -345,7 +346,7 @@ function Repair({
             )}
           </CardDescription>
         </CardHeader>
-        <Table>
+        <Table aria-label={t("Triage rules", "分流规则")}>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
               <TableHead className="pl-4 sm:pl-6">
@@ -391,7 +392,12 @@ function Repair({
             <summary className="cursor-pointer font-medium">
               {t("What {doc} in the prompt holds", "提示词里 {doc} 的内容")}
             </summary>
-            <pre className="mt-2 max-h-[560px] overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5 whitespace-pre-wrap">
+            <pre
+              tabIndex={0}
+              role="region"
+              aria-label={t("Prompt documentation", "提示词文档")}
+              className="mt-2 max-h-[560px] overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5 whitespace-pre-wrap"
+            >
               {r.doc}
             </pre>
           </details>
@@ -399,7 +405,12 @@ function Repair({
             <summary className="cursor-pointer font-medium">
               {t("The last-turn message", "最后一个回合")}
             </summary>
-            <pre className="mt-2 overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5 whitespace-pre-wrap">
+            <pre
+              tabIndex={0}
+              role="region"
+              aria-label={t("Last-turn message", "最后一个回合")}
+              className="mt-2 overflow-auto rounded-in-card bg-muted/50 p-3 font-mono text-xs leading-5 whitespace-pre-wrap"
+            >
               {r.final}
             </pre>
           </details>

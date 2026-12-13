@@ -105,6 +105,7 @@ export default async function Sources({
         </PageTitle>
         <div className="flex flex-wrap items-center justify-between gap-3">
           <PillNav
+            label={t("Filter sources", "筛选来源")}
             items={(Object.keys(FILTERS) as Filter[]).map((key) => ({
               href: {
                 pathname: "/sources",
@@ -121,15 +122,17 @@ export default async function Sources({
             )}
             <RiSearchLine className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
             <input
+              type="search"
+              aria-label={t("Search by name or table", "搜索名称或表名")}
               name="q"
               defaultValue={q}
               placeholder={t("Search by name or table", "搜索名称或表名")}
-              className="h-9 w-full rounded-3xl border border-transparent bg-input/50 pr-3 pl-9 text-sm outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30"
+              className="h-9 w-full rounded-3xl border border-transparent bg-input/50 pr-3 pl-9 text-base outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-3 focus-visible:ring-ring/30 md:text-sm"
             />
           </form>
         </div>
         <Card className="py-2">
-          <Table>
+          <Table aria-label={t("Source status", "来源状态")}>
             <TableHeader>
               <TableRow className="hover:bg-transparent">
                 <TableHead className="pl-4 sm:pl-6">
@@ -148,7 +151,7 @@ export default async function Sources({
                 <TableHead className="hidden lg:table-cell">
                   {t("Took", "耗时")}
                 </TableHead>
-                <TableHead className="pr-4 sm:pr-6">
+                <TableHead className="hidden pr-6 sm:table-cell">
                   {t("Last write", "最近写入")}
                 </TableHead>
               </TableRow>
@@ -156,7 +159,7 @@ export default async function Sources({
             <TableBody>
               {rows.map((s) => (
                 <TableRow key={s.id} className="relative">
-                  <TableCell className="pl-4 sm:pl-6">
+                  <TableCell className="pl-4 max-sm:w-1/2 max-sm:wrap-anywhere max-sm:whitespace-normal sm:pl-6">
                     <Link
                       href={`/sources/${s.id}`}
                       className="flex flex-col after:absolute after:inset-0"
@@ -166,8 +169,19 @@ export default async function Sources({
                         {s.id}
                       </span>
                     </Link>
+                    <span
+                      className={cn(
+                        "mt-1 block text-xs tabular-nums sm:hidden",
+                        failing(s)
+                          ? "text-destructive"
+                          : "text-muted-foreground"
+                      )}
+                    >
+                      {t("Last write", "最近写入")} ·{" "}
+                      {s.lastOk ? t.time(s.lastOk) : "—"}
+                    </span>
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="max-sm:w-1/2 max-sm:whitespace-normal">
                     <SourceStatus source={s} />
                     {running && s.run.round_at !== running.started_at && (
                       <span className="ml-2 text-xs text-muted-foreground">
@@ -191,7 +205,7 @@ export default async function Sources({
                   </TableCell>
                   <TableCell
                     className={cn(
-                      "pr-4 tabular-nums sm:pr-6",
+                      "hidden pr-6 tabular-nums sm:table-cell",
                       failing(s) ? "text-destructive" : "text-muted-foreground"
                     )}
                   >

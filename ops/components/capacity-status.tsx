@@ -159,7 +159,10 @@ export async function CapacityStatus() {
           <summary className="cursor-pointer font-medium">
             {t("Storage breakdown", "查看各部分占用和增速")}
           </summary>
-          <Table className="mt-2 text-xs tabular-nums sm:text-sm">
+          <Table
+            aria-label={t("Storage breakdown", "各部分占用和增速")}
+            className="mt-2 text-xs tabular-nums sm:text-sm"
+          >
             <TableHeader>
               <TableRow>
                 <TableHead className="pl-0">{t("Component", "项目")}</TableHead>

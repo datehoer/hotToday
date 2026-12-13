@@ -16,6 +16,12 @@ export default async function ConsoleLayout({
     : sources.filter((s) => s.run.status === "ok").length
   return (
     <SidebarProvider>
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-3 focus:left-3 focus:z-50 focus:rounded-lg focus:bg-background focus:p-3 focus:shadow-lg"
+      >
+        {t("Skip to content", "跳到主要内容")}
+      </a>
       <AppSidebar
         user={user}
         failing={sources.filter(failing).length}
@@ -34,7 +40,9 @@ export default async function ConsoleLayout({
           }
         }
       />
-      <SidebarInset className="min-w-0">{children}</SidebarInset>
+      <SidebarInset id="main-content" tabIndex={-1} className="min-w-0">
+        {children}
+      </SidebarInset>
     </SidebarProvider>
   )
 }
