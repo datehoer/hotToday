@@ -4,6 +4,7 @@ import {
   RiChatAiLine,
   RiCheckLine,
   RiDashboardLine,
+  RiStackLine,
   RiDatabase2Line,
   RiErrorWarningLine,
   RiFireFill,
@@ -170,6 +171,7 @@ export type RoundBrief = {
 const NAV = [
   { href: "/", label: ["Overview", "概况"], icon: RiDashboardLine },
   { href: "/sources", label: ["Sources", "源"], icon: RiDatabase2Line },
+  { href: "/collection", label: ["Collection", "采集中心"], icon: RiStackLine },
   { href: "/runs", label: ["Rounds", "运行"], icon: RiHistoryLine },
   { href: "/repairs", label: ["AI repair", "AI 修复"], icon: RiRobot2Line },
   { href: "/agent", label: ["AI agent", "AI 助手"], icon: RiChatAiLine },
@@ -1028,12 +1030,14 @@ export function ChatComposer({
   busy,
   sources = [],
   initialSource,
+  initialMessage = "",
   examples = [],
 }: {
   id: number | null
   busy: boolean // the model is still on the last message
   sources?: SourceChoice[]
   initialSource?: string
+  initialMessage?: string
   examples?: string[]
 }) {
   const t = useT()
@@ -1042,7 +1046,7 @@ export function ChatComposer({
   const [task, setTask] = useState<SourceTask>("fix")
   const source = sources.find((s) => s.key === key) ?? null
   const prompt = source ? taskPrompt(t, task, source.key) : ""
-  const [text, setText] = useState("")
+  const [text, setText] = useState(initialMessage)
   const [error, setError] = useState<string | null>(null)
   const [pending, start] = useTransition()
   const send = () => {

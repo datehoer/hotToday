@@ -43,6 +43,7 @@ import {
   type ChatBrief,
   type ChatEvent,
 } from "@/lib/ops"
+import { collector, validKey, type Run } from "@/lib/collector"
 import { cn, fmtNum } from "@/lib/utils"
 
 export async function generateMetadata(): Promise<Metadata> {
@@ -56,9 +57,9 @@ export async function generateMetadata(): Promise<Metadata> {
 export default async function Agent({
   searchParams,
 }: {
-  searchParams: Promise<{ c?: string; source?: string }>
+  searchParams: Promise<{ c?: string; source?: string; collection?: string }>
 }) {
-  const { c, source } = await searchParams
+  const { c, source, collection } = await searchParams
   const t = await getT()
   const id = /^\d+$/.test(c ?? "") ? Number(c) : null
   const [chats, chat, board] = await Promise.all([
@@ -77,6 +78,26 @@ export default async function Agent({
     }))
     .sort((a, b) => a.key.localeCompare(b.key))
   const target = sources.find((s) => s.key === source)?.key
+  let initialMessage = ""
+  if (!id && collection && validKey(collection)) {
+    const history = await collector<{ items: Run[] }>(
+      `sources/${collection}/history?limit=3`
+    )
+    if (history) {
+      const summary = history.items.map((r) => [
+        r.queued_at,
+        r.state,
+        r.stats.attempted,
+        r.stats.article,
+        r.stats.errors?.slice(0, 3).map((e) => [e.stage, e.reason, e.status]),
+      ])
+      initialMessage =
+        t(
+          `Diagnose collector source ${collection}. Using the recent run data, suggest next steps without changing files. `,
+          `请诊断采集来源 ${collection}，根据最近的记录分析原因并给出建议，先不改动文件。`
+        ) + JSON.stringify(summary).slice(0, 2000)
+    }
+  }
   // A chat fills the window at every width, the new-chat view from lg up, and each pane scrolls
   // inside; on phones the new-chat card and the list stack at their own height.
   const fill = id ? "min-h-0 grow basis-0" : "lg:min-h-0 lg:grow lg:basis-0"
@@ -116,10 +137,11 @@ export default async function Agent({
                       {t("New chat", "新对话")}
                     </CardTitle>
                     <ChatComposer
-                      key={target ?? "general"}
+                      key={target ?? collection ?? "general"}
                       id={null}
                       sources={sources}
                       initialSource={target}
+                      initialMessage={initialMessage}
                       busy={false}
                       examples={[
                         t(

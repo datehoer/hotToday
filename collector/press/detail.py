@@ -1,0 +1,259 @@
+"""Read only visible, publisher-specific article containers and documented metadata."""
+
+import json
+import re
+from datetime import date, datetime
+from urllib.parse import urlsplit
+
+from bs4 import BeautifulSoup
+
+from .discovery import instant
+from .sources import BOARD, PRESS, PUBLISHERS, SOURCES, target
+from .statistics import fed_fields, tables_from, text
+
+_DATES = {
+    "openai": ("main p.text-meta", "%B %d, %Y"),
+    "anthropic": ("main time, article time", "%Y-%m-%d"),
+    "worldbank": ("main time", "%B %d, %Y"),
+    "federalreserve": ("#article .article__time", "%B %d, %Y"),
+    "stats_cn": (".detail-title-des p", "%Y/%m/%d %H:%M"),
+    "destatis": ("main #content .h-no-margin-top", "%d %B %Y"),
+    "ons": (".alert-bulletins__date", "%d %B %Y"),
+    "abs_au": ("#release-date-section .field__item", "%d/%m/%Y"),
+    "arxiv": ('meta[name="citation_date"]', "%Y/%m/%d"),
+    "diyicaijing": (".title em.f-fl", "%Y-%m-%d %H:%M:%S"),
+}
+_ARTICLES = {"BlogPosting", "Article", "NewsArticle", "TechArticle", "SocialMediaPosting"}
+_PAYWALL = (
+    '.paywall, #paywall, [data-paywall], .subscription-wall, .piano-paywall, '
+    '[itemprop="isAccessibleForFree"][content="false" i], .subscriber-only, .premium-content'
+)
+_NOISE = (
+    'script, style, template, noscript, [hidden], [aria-hidden="true"], '
+    'aside, nav, footer, figure, figcaption, .ad, .advertisement, .related, .caption, '
+    '.newsletter, .image-blot, .shortcode-media, .article__time, .releaseTime, '
+    '.chartImage, .abs-chart-footnotes, .wp-block-embed, .wp-block-pullquote, '
+    '.uni-ai-summary, .uni-article-newsletter'
+)
+
+
+def _schema(soup):
+    """Check nested restrictions too. Never read articleBody from a script."""
+    article, denied = {}, False
+    for node in soup.select('script[type="application/ld+json"]'):
+        try:
+            stack = [json.loads(node.string or "")]
+        except (ValueError, RecursionError):
+            continue
+        while stack:
+            entry = stack.pop()
+            if isinstance(entry, list):
+                stack.extend(reversed(entry))
+            elif isinstance(entry, dict):
+                if str(entry.get("isAccessibleForFree")).rsplit("/", 1)[-1].casefold() == "false":
+                    denied = True
+                kind = entry.get("@type")
+                if not article and isinstance(kind, str) and kind in _ARTICLES:
+                    article = entry
+                stack.extend(v for v in entry.values() if isinstance(v, (dict, list)))
+    return article, denied
+
+
+def _name(value):
+    if isinstance(value, dict):
+        value = value.get("name")
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _content(soup, selector):
+    node = soup.select_one(selector)
+    return (node.get("content") or "").strip() if node else ""
+
+
+def _credit(soup, source, meta):
+    if source == "arxiv":
+        return ", ".join(a.get("content", "") for a in soup.select('meta[name="citation_author"]'))
+    selectors = {"globalnews": ".c-byline__attribution", "ifanr": ".c-card-author__name",
+                 "diyicaijing": ".title .names", "dawn": ".story__byline .story__author, .story__byline > a"}
+    if source in selectors and (credit := text(soup.select_one(selectors[source]))):
+        return credit.split("责编")[0].strip() if source == "diyicaijing" else credit
+    authors = meta.get("author")
+    if not isinstance(authors, list):
+        authors = [authors]
+    credit = ", ".join(filter(None, map(_name, authors)))
+    credit = credit or _content(soup, 'meta[name="author"], meta[name="article-author"]')
+    return re.sub(r"\s*[^,\s]+@[^,\s]+", "", credit).strip()
+
+
+def _publication(soup, source, meta, url):
+    # A calendar date must not acquire a made-up timezone or time of day.
+    day = None
+    for value in (_content(soup, 'meta[property="article:published_time"]'),
+                  _content(soup, 'meta[name="published_time"]'), meta.get("datePublished"),
+                  _content(soup, 'meta[name="date"]') if source in BOARD else ""):
+        if stamp := instant(value):
+            return {"article_published_at": stamp}
+        if isinstance(value, str) and not day:
+            try:
+                day = date.fromisoformat(value).isoformat()
+            except ValueError:
+                pass
+    if (source == "dawn" and (published := soup.select_one(".story__time[datetime], .story__time time[datetime]"))
+            and (stamp := instant(published.get("datetime")))):
+        return {"article_published_at": stamp}
+    if day:
+        return {"article_date": day}
+    if source not in _DATES:
+        return {}
+    selector, fmt = _DATES[source]
+    node = soup.select_one(selector)
+    if not node and source == "anthropic" and urlsplit(url).path.startswith("/claude-"):
+        node = soup.select_one("main .landing p.eyebrow, main section p.eyebrow")
+        fmt = "%B %d, %Y"
+    if not node:
+        return {}
+    value = node.get("datetime") or node.get("content") or text(node)
+    if source == "destatis":
+        value = value.rsplit(" of ", 1)[-1]
+    try:
+        parsed = datetime.strptime(value, fmt)
+    except ValueError:
+        return {}
+    if source in {"diyicaijing", "stats_cn"}:
+        return {"article_published_at": parsed.isoformat() + "+08:00"}
+    return {"article_date": parsed.date().isoformat()}
+
+
+def _metadata(soup, source, meta, url):
+    fields = _publication(soup, source, meta, url)
+    title = (_content(soup, 'meta[property="og:title"]') or _name(meta.get("headline"))
+             or text(soup.select_one("main h1, article h1")) or text(soup.title))
+    if title:
+        fields["article_title"] = " ".join(title.split())[:400]
+    credit = _credit(soup, source, meta)
+    fields["article_credit"] = (credit or SOURCES[source]["name"])[:160]
+    canonical = soup.select_one('link[rel="canonical"][href]')
+    if canonical and (address := target(source, canonical["href"])):
+        fields["original_url"] = address
+    origin = _name(meta.get("sourceOrganization"))
+    if origin:
+        fields["original_publisher"] = origin[:160]
+    elif source in PRESS or source in {"unnews", "yna"}:
+        fields["original_publisher"] = SOURCES[source]["name"]
+        fields.setdefault("original_url", url)
+    return fields
+
+
+def _parts(soup, source, url):
+    if source in PUBLISHERS:
+        yield from soup.select(PUBLISHERS[source].paragraphs)
+    elif source in BOARD:
+        body = soup.select_one(BOARD[source].body)
+        if body:
+            yield from body.find_all("p", recursive=False)
+    elif source == "deepmind" and urlsplit(url).netloc == "blog.google":
+        yield from soup.select("article .article-container .uni-article-paragraph .rich-text > p")
+    else:
+        site = PRESS[source]
+        for body in soup.select(site.body):
+            if source == "ons" and body.parent.get("id", "").startswith((
+                "related-links", "cite-this", "glossary", "data-on-", "data-sources-"
+            )):
+                continue
+            yield from body.select(site.parts)
+
+
+def _paragraphs(soup, source, url):
+    parts = []
+    for node in _parts(soup, source, url):
+        value = text(node)
+        if source == "dawn":
+            value = value.replace("\u00ad", "")
+            if value.startswith("Published in Dawn, "):
+                continue
+        if not value or value.casefold().startswith((
+            "sign up for ", "sign up to ", "sign up here ", "subscribe to ", "follow us ", "read more:",
+            "also read:", "advertisement", "get our newsletter", "skip past newsletter promotion",
+            "are you interested in this type of content?", "want to stay in the know?",
+            "leia também:", "saiba mais:", "for media inquiries,", "implementation note issued",
+            "source dataset:", "source datasets:", "figure ", "back to table of contents",
+            "download this chart", "we will take appropriate actions in response to notice of copyright",
+            "to participate in our polls, sign up", "— with files from ", "story continues below advertisement",
+        )):
+            continue
+        if source in BOARD and re.fullmatch(r"(?:\S+@yna\.co\.kr\s*)?\(END\)|\(\s*[a-z]+\s*\)", value):
+            continue
+        if source == "destatis" and (" tel: " in value or value == "More information:"):
+            continue
+        if source == "federalreserve" and node.find("a") and not any(
+                t.strip(" |\n\t") for t in node.find_all(string=True, recursive=False)):
+            continue
+        if source in PUBLISHERS and re.match(r"(?i)^find more .{1,100} coverage here,? and follow ", value):
+            continue
+        parts.append(value)
+    if source in PUBLISHERS and parts and parts[-1].endswith(":"):
+        parts.pop()
+    return parts
+
+
+def _worldbank_links(soup):
+    urls = {}
+    for link in soup.select("main .cmp-text a[href]"):
+        try:
+            parsed = urlsplit(link["href"])
+        except ValueError:
+            continue
+        if parsed.scheme == "https" and parsed.netloc in {
+            "data.worldbank.org", "datahelpdesk.worldbank.org", "databank.worldbank.org",
+            "datacatalog.worldbank.org", "data360.worldbank.org", "openknowledge.worldbank.org",
+        }:
+            address = f"https://{parsed.netloc}{parsed.path}"
+            urls[address] = {"url": address, "label": text(link), "type": "reference"}
+    return list(urls.values())
+
+
+def extract(source: str, markup: str, url: str) -> dict:
+    """Return metadata with an explicit lead reason if there is no usable public body."""
+    soup = BeautifulSoup(markup, "lxml")
+    meta, denied = _schema(soup)
+    fields = _metadata(soup, source, meta, url)
+    if denied or soup.select_one(_PAYWALL):
+        return dict(fields, article_kind="lead", lead_reason="restricted")
+    if source == "indianexpress" and str(meta.get("isAccessibleForFree")).casefold() != "true":
+        return dict(fields, article_kind="lead", lead_reason="unconfirmed_access")
+    if source == "unnews" and (soup.select_one(".live-blog, .liveblog, [data-live-blog]")
+            or re.match(r"(?i)^live(?: updates?| coverage)?\s*[:|–-]", fields.get("article_title", ""))):
+        return dict(fields, article_kind="lead", lead_reason="live_page")
+    for node in soup.select(_NOISE):
+        node.decompose()
+    if source == "arxiv":
+        abstract = re.sub(r"^Abstract:\s*", "", text(soup.select_one(PRESS[source].body)))
+        if len(abstract) >= 160:
+            return dict(fields, article_kind="abstract", content=abstract)
+        return dict(fields, article_kind="lead", lead_reason="missing_text")
+
+    if source == "federalreserve":
+        fields.update(fed_fields(soup, url))
+    if source == "stats_cn" and (region := soup.select_one(".txt-content .trs_editor_view")):
+        fields["tables"] = tables_from(region, url)
+    if source == "worldbank" and (links := _worldbank_links(soup)):
+        fields["attachments"] = links
+
+    parts = _paragraphs(soup, source, url)
+    size = sum(map(len, parts))
+    complete = size >= 200 and sum(len(p) >= 25 for p in parts) >= 3
+    if source in PUBLISHERS:
+        complete = size >= 500 and len(parts) >= 4 and sum(len(p) >= 45 for p in parts) >= 3
+    elif source == "anthropic":
+        path = urlsplit(url).path
+        fields["release_type"] = "product" if path.startswith("/claude-") else path.split("/")[1]
+        if (path.startswith("/news/") and "statement" in path and len(parts) == 2
+                and min(map(len, parts)) >= 25 and size >= 200):
+            fields["release_type"] = "short_statement"
+            complete = True
+    elif source == "federalreserve" and fields.get("attachments") and size >= 80:
+        # Official one-paragraph releases sometimes consist of a decision and its exhibits.
+        complete = True
+    if not complete:
+        return dict(fields, article_kind="lead", lead_reason="missing_text")
+    return dict(fields, article_kind="article", content="\n\n".join(parts))

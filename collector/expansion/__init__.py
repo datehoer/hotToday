@@ -1,0 +1,156 @@
+"""Collect a registered expansion source, keeping failed discovery and failed details distinct."""
+
+from collections import Counter
+
+from lxml import etree
+
+from collector import news_reader, transport
+
+from . import articles, datasets
+from .sources import SITES, SOURCES, accepts, disabled_reason, endpoints
+
+__all__ = ["SOURCES", "accepts", "collect"]
+
+
+class _Run:
+    def __init__(self, source, limit, details):
+        self.source = source
+        self.limit = limit
+        self.details = details
+        self.reader = news_reader.NewsReader(source)
+        self.rows = []
+        self.errors = []
+        self.stats = Counter(attempted=0, article=0, lead=0, dataset=0, missing_text=0)
+
+    def error(self, stage, reason, url, status=None):
+        self.errors.append({"stage": stage, "reason": reason, "url": url, "status": status})
+        self.stats[reason] += 1
+
+    async def fetch(self, url, *, stage, allowed, **options):
+        try:
+            return await self.reader.fetch(url, allowed=allowed, **options)
+        except transport.FetchError as exc:
+            self.error(stage, exc.reason, exc.url or url, exc.status)
+            return None
+
+    def add(self, row):
+        self.stats["attempted"] += 1
+        if not row.get("hot_label"):
+            self.error("parse", "missing_title", row["hot_url"])
+            return
+        key = self.source
+        publisher = "Anthropic" if key == "anthropic_research" else key
+        item = {
+            "source": key, "article_kind": "lead", "content": "", "article_credit": "",
+            "original_url": row["hot_url"], "original_publisher": publisher,
+            "tables": [], "attachments": [], **row,
+        }
+        if not (item.get("article_published_at") or item.get("article_date")):
+            self.stats["missing_date"] += 1
+        self.stats[item["article_kind"]] += 1
+        self.rows.append(item)
+
+
+async def _discover(run):
+    items = {}
+    for endpoint in endpoints(run.source):
+        allowed = {endpoint}
+        response = await run.fetch(endpoint, stage="index", allowed=allowed.__contains__,
+                                   max_bytes=4 * 1024 * 1024)
+        if response is None:
+            continue
+        if run.source == "mas" and articles.mas_maintenance(response.text):
+            run.error("index", "maintenance", endpoint, response.status)
+            continue
+        try:
+            if run.source == "esa":
+                entries = articles.esa_items(response.body)
+            elif run.source == "mistral" or SITES[run.source].kind == "feed":
+                entries = articles.feed_items(run.source, response.body, details=run.details)
+            else:
+                entries = articles.html_items(run.source, response.url, response.text)
+            found = False
+            for row in entries:
+                items.setdefault(row["hot_url"], row)
+                found = True
+            if not found:
+                reason = "maintenance" if "<title>maintenance</title>" in response.text.lower() else "empty_index"
+                run.error("index", reason, endpoint)
+        except (ValueError, TypeError, etree.XMLSyntaxError, RecursionError):
+            run.error("index", "invalid_index", endpoint)
+    if run.source == "rbi":
+        # A single annual issue has 25+ chapters. Give three of every four slots to current notices.
+        annual = [u for u in items if "AnnualReportPublications" in u]
+        news = [u for u in items if "BS_PressReleaseDisplay" in u]
+        annual_slots = max(run.limit // 4, run.limit - len(news))
+        notice_slots = max(run.limit - annual_slots, run.limit - len(annual))
+        return {u:items[u] for u in news[:notice_slots]+annual[:annual_slots]}
+    return items
+
+
+async def _articles(run, url):
+    source = run.source
+    # Even when authorized, CNA supplies RSS metadata only. A direct lookup
+    # must match a current feed item and must not request the article.
+    if url and source != "cna" and run.details:
+        items = {url: {"hot_url": url}}
+    else:
+        items = await _discover(run)
+    blocked = False
+    for target, row in items.items():
+        if url and target != url:
+            continue
+        row["source_record"] = {k:v for k,v in row.items() if k in (
+            "hot_label","hot_url","article_published_at","article_date","article_credit","doi"
+        )}
+        if SITES[source].kind=="feed":
+            row["feed_channel"]=source
+        if row.get("restricted_feed_item"):
+            run.error("detail", "restricted", target)
+        elif run.details and source != "cna" and not blocked and not row.get("content"):
+            response = await run.fetch(target, stage="detail", allowed=lambda u: accepts(source, u),
+                                       max_bytes=4 * 1024 * 1024)
+            if response:
+                details, reason = articles.extract(source, response.url, response.text)
+                if reason:
+                    run.error("detail", reason, target, response.status)
+                    if reason == "maintenance":
+                        blocked = True
+                if "article_published_at" in details:
+                    row.pop("article_date", None)
+                elif "article_date" in details and "article_published_at" in row:
+                    details.pop("article_date")
+                if response.url!=target:
+                    row["discovery_url"]=target
+                row.update(details, hot_url=response.url)
+            else:
+                # A publisher-wide refusal or login redirect should not trigger
+                # another 24 requests. Other independent detail errors remain visible.
+                last = run.errors[-1]
+                blocked = (run.reader.stopped or
+                           last["status"] in (401, 403, 429) or
+                           last["reason"] in ("non_public_address", "route_rejected", "identity_redirect"))
+        elif blocked:
+            run.stats["skipped_after_refusal"] += 1
+        run.add(row)
+        if run.stats["attempted"] >= run.limit:
+            break
+
+
+_DATASETS = {"hkexnews": datasets.hkexnews, "bcb": datasets.bcb,
+             "artificial_analysis": datasets.artificial_analysis}
+
+
+async def collect(source: str, *, limit: int = 25, url: str | None = None,
+                  board: list[dict] | None = None, include_details: bool = True
+                  ) -> tuple[list[dict], dict]:
+    run = _Run(source, 1 if url is not None else limit, include_details)
+    if source not in SOURCES or (url is not None and not accepts(source, url)):
+        run.error("route", "route_rejected", url or "")
+    elif disabled_reason(source):
+        run.error("config", "authorization_required", url or "")
+    elif limit > 0:
+        await _DATASETS.get(source, _articles)(run, url)
+        if not run.rows and not run.errors:
+            run.error("index", "empty_result", url or endpoints(source)[0])
+    return run.rows, {**run.stats, "errors": run.errors}

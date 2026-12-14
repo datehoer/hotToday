@@ -20,6 +20,8 @@ def get_bilibili_hot_data():
             res = requests.get(bilibili_hot_url, headers=bili_headers, timeout=HTTP_TIMEOUT)
             data = res.json()
         except Exception as exc:
+            if getattr(requests, "managed", False) is True:  # 统一客户端已按来源配置处理重试
+                raise
             err -= 1
             logger.warning(f"bilibili_hot fetch exception retries_left={err}: {exc}")
             time.sleep(3)
@@ -44,6 +46,8 @@ def get_bilibili_hot_data():
                 })
             return {"data": {"list": converted}}
         else:
+            if getattr(requests, "managed", False) is True:
+                raise ValueError("bilibili_hot returned no ranking")
             err -= 1
             logger.warning(f"bilibili_hot data get error code={data_code}, retries_left={err}")
             time.sleep(3)

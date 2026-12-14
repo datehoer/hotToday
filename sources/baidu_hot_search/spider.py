@@ -18,6 +18,8 @@ def get_baidu_data(proxy=None):
     try:
         response = curl_requests.get(URL, timeout=30, impersonate="chrome", **kwargs)
     except Exception as err:
+        if getattr(curl_requests, "managed", False) is True:  # 已指定客户端，不再重复请求
+            raise
         try:
             response = plain_requests.get(URL, timeout=30, **kwargs)
         except Exception as fallback_err:

@@ -6,6 +6,8 @@ An hourly crawler for trending topics, news and community discussions, with sour
 
 [Live rankings](https://www.hotday.uk/) · [Frontend & API](https://github.com/datehoer/hot-rank-web) · [Console setup](ops/README.md) · [Board storage and rollback (zh-CN)](docs/rank-storage.md) · [Embedding jobs and indexes (zh-CN)](docs/embedding-queue.md)
 
+[Internal collection service](docs/content-service.md) · Optional authenticated refresh jobs, article history, datasets and reproducible JSONL exports.
+
 ## What it does
 
 - **107 source plugins** for Chinese and international news, communities, technology, finance, games and design. Each source owns its fetch and extraction rules in `sources/<key>/`.

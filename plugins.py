@@ -33,6 +33,7 @@ import shutil
 import sys
 import threading
 import time
+from contextvars import copy_context
 from functools import lru_cache
 from importlib import metadata
 from pathlib import Path
@@ -222,7 +223,7 @@ def _seconds(text):
     return int(m[1]) * (60 if m[2] == "m" else 1)
 
 
-def _entry(folder, entry, proxy):
+def _entry(folder, entry, proxy, *, managed=False):
     m = re.fullmatch(r"(\w+):(\w+)", str(entry or ""))
     if not m:
         raise SpecError("fetch.entry 要写成 <模块>:<函数>")
@@ -230,11 +231,16 @@ def _entry(folder, entry, proxy):
     if not path.is_file():
         raise SpecError(f"sources/{folder.name}/ 里没有 {m[1]}.py")
     name = f"source_{folder.name}_{m[1]}"
+    if managed:
+        name += "_managed"
     module = sys.modules.get(name)
     if module is None:
         module_spec = importlib.util.spec_from_file_location(name, path)
         module = importlib.util.module_from_spec(module_spec)
         module_spec.loader.exec_module(module)
+        if managed:
+            from collector.board_http import bind
+            bind(module, folder.name)
         sys.modules[name] = module
     func = getattr(module, m[2], None)
     if not callable(func):
@@ -281,7 +287,7 @@ def _call(func, seconds, **kwargs):
         except BaseException as err:
             box["error"] = err
 
-    worker = threading.Thread(target=run, daemon=True)
+    worker = threading.Thread(target=copy_context().run, args=(run,), daemon=True)
     worker.start()
     worker.join(seconds)
     if worker.is_alive():
@@ -319,6 +325,10 @@ def _fetch_rss(url, timeout):
     request = Request(url, headers={"User-Agent": "Mozilla/5.0 HotToday/1.0"})
     with urlopen(request, timeout=timeout) as response:
         body = response.read(RSS_MAX_BYTES + 1)
+    return parse_rss(url, body)
+
+
+def parse_rss(url, body):
     if len(body) > RSS_MAX_BYTES:
         raise ValueError("RSS feed exceeds size limit")
     root = ElementTree.fromstring(body.lstrip())

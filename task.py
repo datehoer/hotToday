@@ -22,7 +22,7 @@ from loguru import logger
 import config
 import plugins
 from etl import primary
-from etl.current_board import save_snapshot
+from collector import boards, network
 from etl.history import Metrics
 from plugins import redact
 
@@ -109,34 +109,27 @@ CREATE INDEX IF NOT EXISTS run_source_idx ON ops.run (source, round_at DESC);
 RUN_SQL = ("INSERT INTO ops.run (round_at, source, name, status, items, ms, error, finished_at) "
            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING")
 # 新源第一次写入时自动建表, 结构和已有源表一样 (key 只含小写字母、数字和下划线)
-TABLE_SQL = 'CREATE TABLE IF NOT EXISTS "{}" (id SERIAL PRIMARY KEY, data JSONB, insert_time BIGINT)'
+TABLE_SQL = boards.TABLE_SQL
 
 
 def crawl(cur, spec):
     """抓一个源并写入快照, 返回 (status, items, error)。cur 为 None 时只抓不写"""
     table = spec["key"]
     try:
-        data = plugins.fetch(spec)
+        data = boards.fetch(spec, plugins)
+    except boards.EmptyBoard:
+        logger.error(f"{table} data is empty, skip insert")
+        return "empty", 0, None
     except Exception as err:
         logger.exception(f"[{table}] fetch error: {err}")
         return "error", None, redact(err)
-    if isinstance(data, dict) and "data" in data:
-        data = data["data"]
-    # 空结果同样视为失败，避免把 {"data": []} 当作成功写入
-    if plugins.empty_board(table, data):
-        logger.error(f"{table} data is empty, skip insert")
-        return "empty", 0, None
     try:
         items = len(plugins.extract_items(table, data))
     except Exception:
         items = None
     if cur:
         try:
-            if not primary.enabled():
-                cur.execute(TABLE_SQL.format(table))
-            save_snapshot(cur, table, json.dumps(data), int(time.time()),
-                          mirror=os.getenv("HOT_WRITE_CURRENT") == "1",
-                          ordered=os.getenv("HOT_WRITE_HISTORY") == "1")
+            boards.save(cur, table, data)
         except Exception as err:
             # PostgreSQL diagnostics can include the entire failed JSONB row.
             logger.error(f"Error inserting into {table}: {type(err).__name__}")
@@ -199,12 +192,27 @@ def run_round():
         record(cur, RUN_SQL, (round_at, key, key, "error", None, None,
                               redact(f"source.yaml 有错: {error}"), int(time.time())))
     try:
+        queued = {}
+        if os.getenv("HOTDAY_QUEUE_BOARDS") == "1":
+            from collector.scheduler import queued_round
+            queued = queued_round([spec["key"] for spec in enabled])
+        policies = {}
+        if not queued:
+            cur.execute("""SELECT EXISTS (SELECT FROM information_schema.columns WHERE
+                         table_schema='content' AND table_name='source' AND column_name='network_override')""")
+            if cur.fetchone()[0]:
+                cur.execute("SELECT source,network_override FROM content.source WHERE network_override <> '{}'::jsonb")
+                policies = dict(cur.fetchall())
         for spec in enabled:
             table = spec["key"]
             start = time.monotonic()
             logger.info(f"[{table}] fetch start")
-            status, items, error = crawl(cur, spec)
-            ms = int((time.monotonic() - start) * 1000)
+            if table in queued:
+                status, items, error, ms = queued[table]
+            else:
+                with network.using(network.Policy(**policies.get(table, {}))):
+                    status, items, error = crawl(cur, spec)
+                ms = int((time.monotonic() - start) * 1000)
             logger.info(f"[{table}] {status} items={items} ({ms / 1000:.2f}s)")
             record(cur, RUN_SQL, (round_at, table, spec["name"], status, items, ms, error, int(time.time())))
     except Exception as error:

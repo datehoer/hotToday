@@ -157,6 +157,13 @@ export default async function SourceDetail({ params, searchParams }: Props) {
                 <RiChatAiLine data-icon="inline-start" />
                 {t("Ask AI", "交给 AI 助手")}
               </Button>
+              <Button
+                variant="outline"
+                nativeButton={false}
+                render={<Link href={`/collection?source=${s.id}`} />}
+              >
+                {t("Collection & refresh", "采集与刷新")}
+              </Button>
               {host && (
                 <Button
                   variant="outline"

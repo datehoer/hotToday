@@ -119,3 +119,9 @@ pnpm lint
 ```
 
 For documentation captures with fictional data, see [docs/examples](../docs/examples/README.md).
+
+## Collection center
+
+Start the [internal collection service](../docs/content-service.md) and set `HOTDAY_API_URL`, `HOTDAY_READ_TOKEN` and `HOTDAY_WRITE_TOKEN` in the console's server-only environment. Restart the console and open `/collection` after signing in. Use loopback HTTP on one machine or a private HTTPS origin across machines. The console can refresh a source, retry a failed detail, change or reset its interval, inspect quality and compare recent versions. The AI action prepares a draft for review.
+
+Open **Collection → source → Network settings** to adjust the HTTP client, route, timeout and retries or restore the source defaults. The comparison runs in the worker and refreshes automatically. It never saves articles or rankings. Specialized plugins keep their own client and use a public homepage for connectivity checks. Apply the [collector schema and proxy settings](../docs/content-service.md#单独设置一个来源的采集网络) before upgrading.

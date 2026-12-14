@@ -6,6 +6,8 @@
 
 [在线热榜](https://www.hotday.uk/) · [前端与 API](https://github.com/datehoer/hot-rank-web) · [后台部署](ops/README.zh-CN.md) · [榜单存储、验证和回退](docs/rank-storage.md) · [向量队列与索引](docs/embedding-queue.md)
 
+[内部采集服务](docs/content-service.md)支持按需刷新热榜、采集新闻正文与数据表、查询历史版本并导出固定的刊物快照。
+
 ## 主要功能
 
 - **107 个来源插件**：覆盖国内外新闻、社区、科技、财经、游戏与设计，每个来源独立维护 `sources/<key>/` 中的抓取和提取规则。
