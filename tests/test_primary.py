@@ -16,7 +16,7 @@ from psycopg2 import sql
 CONFIG = SimpleNamespace(PROXIES={}, PG_DB="", PG_HOST="", PG_PORT=0, PG_USER="", PG_PASSWORD="")
 with patch.dict(sys.modules, {"config": CONFIG}):
     import task
-    from etl import history, incremental, primary, raw_day
+    from etl import backfill, detach, history, incremental, primary, raw_day
     from etl.current_board import save_snapshot
 
 
@@ -43,6 +43,8 @@ class PrimaryFlags(unittest.TestCase):
         for argv in (["rollback", "--apply"], ["check", "--apply"], ["rollback", "--since", "9999-12-31"]):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
                 primary.main(argv)
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            detach.main(["--app"])
 
 
 @unittest.skipUnless(DSN, "set HOT_STORE_TEST_DSN to a private local PostgreSQL test instance")
@@ -249,6 +251,113 @@ class PrimaryTests(unittest.TestCase):
             with self.conn:
                 if self.value("SELECT to_regclass('public.unavailable_old_table')"):
                     self.cur.execute("ALTER TABLE unavailable_old_table RENAME TO douban_movie")
+
+    def test_fresh_source_needs_no_source_table_even_on_first_etl_or_rollback_preview(self):
+        data = '[{"title":"Native","url":"a","rank":1}]'
+        def save(ts):
+            save_snapshot(self.cur, "v2ex", data, ts, mirror=True, ordered=True)
+
+        save(START)
+        save(NOW)
+        self.assertFalse(primary.has_legacy_table(self.cur, "v2ex"))
+        self.assertIn("v2ex", incremental.get_sources(self.cur, include_primary=True))
+        self.assertTrue(primary.check_registered(self.cur, "v2ex").startswith('"rank_store".'))
+        self.assertEqual(incremental.process_table(self.conn, "v2ex", 0, history=True), (1, 2, 2))
+        self.assertEqual(raw_day.seal_pending(self.conn), (1, 0))
+        self.assertEqual(len(list(backfill.snapshots(self.cur, "v2ex", START, True))), 2)
+        topic = self.value("SELECT id FROM hot_topic WHERE title='Native'")
+        self.assertEqual(len(history.topic_history(self.cur, topic)), 2)
+        self.assertEqual(primary.rollback(self.cur, "v2ex", DAY), 2)
+        self.assertFalse(primary.has_legacy_table(self.cur, "v2ex"))
+        self.assertEqual(primary.rollback(self.cur, "v2ex", DAY, apply=True), 2)
+        with patch.dict(os.environ, HOT_BOARD_PRIMARY="0"):
+            save(NOW + 1)
+        self.assertEqual(self.value("SELECT array_agg(id ORDER BY id) FROM v2ex"), [1, 2, 3])
+        self.conn.rollback()
+
+    def test_missing_registration_must_not_restart_existing_history(self):
+        self.cur.execute("INSERT INTO etl_checkpoint(source,last_id) VALUES ('v2ex',900)")
+        with self.assertRaisesRegex(ValueError, "existing history"):
+            save_snapshot(self.cur, "v2ex", '[{"title":"New"}]', NOW, mirror=True, ordered=True)
+        self.assertFalse(primary.has_legacy_table(self.cur, "v2ex"))
+
+    def test_detach_shared_sequence_and_drop_both_legacy_tables(self):
+        self.cur.execute(task.TABLE_SQL.format("linuxdo"))
+        self.cur.execute("""
+            CREATE TABLE mcpmarket (id integer PRIMARY KEY DEFAULT nextval('linuxdo_id_seq'),
+                                    data jsonb, insert_time bigint)
+        """)
+        def save(source):
+            save_snapshot(self.cur, source, '[{"title":"a","name":"b"}]', NOW,
+                          mirror=True, ordered=True)
+
+        for name in ("linuxdo", "mcpmarket"):
+            save(name)
+        with self.assertRaisesRegex(ValueError, "unprocessed"):
+            detach.detach(self.cur)
+        # Keep the test transactional, including the simulated removal.
+        self.cur.execute("""
+            INSERT INTO etl_checkpoint(source,last_id)
+                SELECT source,last_row_id FROM rank_store.primary_source;
+            INSERT INTO rank_store.history_cursor(source,source_row_id,captured_at)
+                SELECT source,source_row_id,captured_at FROM rank_store.board_inbox
+        """)
+        self.assertEqual(detach.detach(self.cur), (1, 2))
+        self.assertEqual(self.value("SELECT last_value FROM linuxdo_id_seq"), 2)
+        self.assertEqual(detach.detach(self.cur, apply=True), (1, 2))
+        self.assertEqual(detach.detach(self.cur, apply=True), (0, 0))
+        self.cur.execute("DROP TABLE linuxdo, mcpmarket")
+        for name in ("mcpmarket", "linuxdo"):
+            self.assertEqual(primary.check_registered(self.cur, name), '"rank_store"."linuxdo_id_seq"')
+            save(name)
+        self.assertEqual(self.value("SELECT array_agg(source_row_id ORDER BY source_row_id) "
+                                    "FROM rank_store.board_inbox"), [1, 2, 3, 4])
+
+    def test_detach_rejects_unrelated_defaults_or_name_collision(self):
+        self.sealed()
+        self.cur.execute("CREATE TABLE outside (id bigint DEFAULT nextval('douban_movie_id_seq'))")
+        with self.assertRaisesRegex(ValueError, "non-migrating"):
+            detach.detach(self.cur, apply=True)
+        self.cur.execute("DROP TABLE outside")
+        self.cur.execute("CREATE SEQUENCE rank_store.douban_movie_id_seq")
+        with self.assertRaisesRegex(ValueError, "in use"):
+            detach.detach(self.cur, apply=True)
+        self.assertEqual(primary.check_registered(self.cur, SOURCE), '"public"."douban_movie_id_seq"')
+
+    def test_detach_readonly_preview_and_failed_postcheck_rolls_back_ddl(self):
+        self.sealed()
+        self.cur.execute("SET TRANSACTION READ ONLY")
+        self.assertEqual(detach.detach(self.cur), (1, 1))
+        self.conn.commit()
+        with patch.object(detach.primary, "check_independent", side_effect=ValueError("postcheck")), \
+                self.assertRaisesRegex(ValueError, "postcheck"), self.conn:
+            detach.detach(self.cur, apply=True)
+        self.assertEqual(primary.check_registered(self.cur, SOURCE), '"public"."douban_movie_id_seq"')
+        self.assertEqual(self.value("SELECT pg_get_serial_sequence('douban_movie','id')"),
+                         "public.douban_movie_id_seq")
+        self.assertEqual(self.value("SELECT last_value FROM douban_movie_id_seq"), 3)
+
+    def test_mixed_day_reseal_after_detach_requires_old_history(self):
+        self.sealed()
+        original = raw_day.read_day(self.cur, SOURCE, DAY)
+        self.assertEqual(detach.detach(self.cur, apply=True), (1, 1))
+        self.cur.execute("DROP TABLE douban_movie")
+        self.save(START + 7)
+        self.cur.execute("""
+            SELECT source_row_id,payload,captured_at,sha256(convert_to(payload::text,'UTF8'))
+            FROM rank_store.board_inbox WHERE source=%s AND source_row_id=4
+        """, (SOURCE,))
+        history.write_batch(self.cur, SOURCE, self.cur.fetchall())
+        self.cur.execute("UPDATE etl_checkpoint SET last_id=4 WHERE source=%s", (SOURCE,))
+        self.assertEqual(raw_day.archive_day(self.cur, SOURCE, DAY, apply=True), (2, 3))
+        self.assertEqual(raw_day.read_day(self.cur, SOURCE, DAY)[:2], original)
+        self.assertEqual(self.value("SELECT count(*) FROM rank_store.board_inbox"), 1)
+        self.assertEqual(primary.rollback(self.cur, SOURCE, DAY), 3)
+        self.assertEqual(len(list(backfill.snapshots(self.cur, SOURCE, START, True))), 4)
+        self.cur.execute("DELETE FROM rank_store.raw_day")
+        with self.assertRaisesRegex(ValueError, "missing archived"):
+            raw_day.archive_day(self.cur, SOURCE, DAY, apply=True)
+        self.conn.rollback()
 
     def test_sequence_privileges_only_probe_sequences_during_catalog_scan(self):
         # With catalog index scans disabled the planner may evaluate pg_class

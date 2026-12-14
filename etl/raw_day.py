@@ -199,7 +199,23 @@ def archive_day(cur, source, day, *, apply=False):
     staged = _staged(cur, source, day, for_update=bool(release)) if active else []
     # Include the entire switch day, even when the final legacy row had
     # already been archived. Later days need no reads of the old table.
-    legacy = [] if active and (active[0] is None or active[0] < _bounds(day)[0]) else _live(cur, source, day)
+    legacy = []
+    start, end = _bounds(day)
+    if not active or (active[0] is not None and active[0] >= start):
+        if not active or primary.has_legacy_table(cur, source):
+            legacy = _live(cur, source, day)
+        else:
+            # A late arrival may reopen the mixed cutover day. Never publish
+            # just the new rows if the original archive was lost or truncated.
+            cur.execute("""
+                SELECT c.source_row_id, c.captured_at, c.payload_sha256
+                FROM rank_store.capture c JOIN rank_store.primary_source p USING(source)
+                WHERE c.source=%s AND c.source_row_id<p.first_row_id
+                  AND c.captured_at>=%s AND c.captured_at<%s
+            """, (source, start, end))
+            archived = {i: (ts, hashlib.sha256(text.encode()).digest()) for i, ts, text in old}
+            if any(archived.get(i) != (ts, bytes(digest)) for i, ts, digest in cur.fetchall()):
+                raise ValueError("missing archived legacy snapshots")
     live = _merge(legacy, staged)
     if live:
         # A manual edit might move an already captured ID to a different

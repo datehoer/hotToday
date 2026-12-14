@@ -74,7 +74,7 @@ def main(argv=None):
                 for row in topic_history(cur, args.topic_id):
                     print(row)
                 return 0
-            sources = get_sources(cur)
+            sources = get_sources(cur, include_primary=args.action in ("verify", "seal"))
             if args.source and args.source not in sources:
                 parser.error("unknown source")
         failures = 0

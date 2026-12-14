@@ -531,6 +531,10 @@ def last_success(cur, key):
             except psycopg2.Error:
                 pass
     try:
+        if primary:
+            cur.execute("SELECT to_regclass(%s)", (sql.Identifier("public", key).as_string(cur),))
+            if not cur.fetchone()[0]:
+                return None, None
         cur.execute(sql.SQL("SELECT insert_time, data FROM {} "
                             "ORDER BY insert_time DESC NULLS LAST, id DESC LIMIT 1")
                     .format(sql.Identifier("public", key)))

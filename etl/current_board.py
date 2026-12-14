@@ -21,13 +21,13 @@ def save_snapshot(cur, source, serialized, captured_at, *, mirror=False, ordered
         registered = cur.fetchone()
         if registered:
             sequence, last_legacy = registered
-        else:
-            # This is the only legacy-table access for a new source/cutover.
-            cur.execute(sql.SQL("CREATE TABLE IF NOT EXISTS {} "
-                                "(id SERIAL PRIMARY KEY, data JSONB, insert_time BIGINT)").format(target))
+        elif primary.has_legacy_table(cur, source):
+            # A pre-existing source must finish its unprocessed legacy tail.
             sequence = primary.check_source(cur, source)
             cur.execute(sql.SQL("SELECT max(insert_time) FROM {}").format(target))
             last_legacy = cur.fetchone()[0]
+        else:
+            sequence, last_legacy = primary.new_sequence(cur, source), None
         # Admission must precede nextval. The marker, raw payload and latest
         # pointer commit together, even on the scheduler's autocommit connection.
         cur.execute("""

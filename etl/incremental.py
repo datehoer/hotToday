@@ -54,7 +54,7 @@ CHECKPOINT_SQL = """
 """
 
 
-def get_sources(cur, only=None):
+def get_sources(cur, only=None, *, include_primary=False):
     if only:
         return [only]
     cur.execute("""
@@ -64,7 +64,13 @@ def get_sources(cur, only=None):
             AND table_name ~ '^[a-z0-9_]+$'
         GROUP BY table_name HAVING count(*)=3 ORDER BY table_name
     """)
-    return [r[0] for r in cur.fetchall() if r[0] not in EXCLUDE]
+    sources = {r[0] for r in cur.fetchall() if r[0] not in EXCLUDE}
+    if include_primary:
+        cur.execute("SELECT to_regclass('rank_store.primary_source')")
+        if cur.fetchone()[0]:
+            cur.execute("SELECT source FROM rank_store.primary_source WHERE active")
+            sources.update(row[0] for row in cur.fetchall())
+    return sorted(sources)
 
 
 def get_checkpoints(cur):
@@ -116,7 +122,7 @@ def process_table(conn, table, last_id, *, history=False, metrics=None):
             cursor_id = (cur.fetchone() or (0,))[0]
             boundary = None
             if use_inbox:
-                cur.execute("SELECT first_row_id FROM rank_store.primary_source "
+                cur.execute("SELECT first_row_id, last_legacy_at FROM rank_store.primary_source "
                             "WHERE source=%s AND active", (table,))
                 boundary = cur.fetchone()
             digest = sql.SQL(",sha256(convert_to(data::text,'UTF8'))" if history else "")
@@ -125,7 +131,7 @@ def process_table(conn, table, last_id, *, history=False, metrics=None):
                 # pass. Its original sequence places all of them before this ID.
                 tail = sql.SQL("")
                 params = ()
-                if cursor_id < boundary[0]:
+                if cursor_id < boundary[0] and boundary[1] is not None:
                     tail = sql.SQL("SELECT id,data,insert_time FROM {} "
                                    "WHERE id>%s AND id<%s UNION ALL ").format(target)
                     params = (cursor_id, boundary[0])
@@ -184,11 +190,7 @@ def run_incremental(only=None, *, metrics=None):
             primary.check_schema(cur)
         else:
             primary.require_legacy(cur, only)
-        sources = get_sources(cur, only)
-        if use_inbox and not only:
-            # Include registered sources independently of legacy table discovery.
-            cur.execute("SELECT source FROM rank_store.primary_source WHERE active")
-            sources = sorted(set(sources).union(row[0] for row in cur.fetchall()))
+        sources = get_sources(cur, only, include_primary=use_inbox)
         checkpoints = get_checkpoints(cur)
     except Exception:
         conn.close()

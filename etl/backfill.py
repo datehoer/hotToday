@@ -20,16 +20,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 from config import PG_HOST, PG_PORT, PG_DB, PG_USER, PG_PASSWORD  # noqa: E402
 from plugins import extract_items  # noqa: E402
 from etl.incremental import get_sources  # noqa: E402
+from etl.primary import has_legacy_table  # noqa: E402
 from etl.raw_day import read_day  # noqa: E402
 
 BATCH = 5000
 
 
 def snapshots(cur, table, cutoff, include_archived=False, *, through_id=None):
-    cur.execute(sql.SQL("SELECT id,insert_time,data::text FROM {} "
-                        "WHERE insert_time >= %s AND (%s IS NULL OR id<=%s) ORDER BY insert_time,id")
-                .format(sql.Identifier("public", table)), (cutoff, through_id, through_id))
-    live = cur.fetchall()
+    live = []
+    if not include_archived or has_legacy_table(cur, table):
+        cur.execute(sql.SQL("SELECT id,insert_time,data::text FROM {} "
+                            "WHERE insert_time >= %s AND (%s IS NULL OR id<=%s) ORDER BY insert_time,id")
+                    .format(sql.Identifier("public", table)), (cutoff, through_id, through_id))
+        live = cur.fetchall()
     if include_archived:
         # Read the staging rows before enumerating sealed days. If sealing
         # commits in between, duplicates are verified and counted only once.
@@ -130,7 +133,7 @@ def main():
     conn.autocommit = False
     cur = conn.cursor()
 
-    tables = get_sources(cur, args.table)
+    tables = get_sources(cur, args.table, include_primary=archived)
     t0 = time.monotonic()
     total_rows = total_items = total_new = 0
     pending = []

@@ -4,6 +4,7 @@ from contextlib import closing
 from datetime import date, datetime, timezone
 import hashlib
 import os
+import re
 import sys
 
 import psycopg2
@@ -64,6 +65,73 @@ def check_schema(cur):
     """)
 
 
+def has_legacy_table(cur, source):
+    if not re.fullmatch(r"[a-z0-9_]{1,63}", source):
+        raise ValueError("invalid source identifier")
+    cur.execute("SELECT to_regclass(%s) IS NOT NULL",
+                (sql.Identifier("public", source).as_string(cur),))
+    return cur.fetchone()[0]
+
+
+def _check_position(cur, source, sequence, maximum, *, legacy):
+    old_max = (sql.SQL("(SELECT max(id) FROM {})").format(sql.Identifier("public", source))
+               if legacy else sql.SQL("0"))
+    cur.execute(sql.SQL("""
+        SELECT last_value::numeric + is_called::int,
+               greatest(0, {},
+                        (SELECT last_id FROM public.etl_checkpoint WHERE source=%s),
+                        (SELECT max(source_row_id) FROM rank_store.board_inbox WHERE source=%s),
+                        (SELECT max(source_row_id) FROM rank_store.capture WHERE source=%s),
+                        (SELECT source_row_id FROM rank_store.current_board WHERE source=%s),
+                        (SELECT last_row_id FROM rank_store.primary_source WHERE source=%s))
+        FROM {}
+    """).format(old_max, sequence), (source,) * 5)
+    next_id, high = cur.fetchone()
+    if not high < next_id <= maximum:
+        raise ValueError("unsafe source sequence position")
+
+
+def check_independent(cur, source, sequence):
+    """An allocator must survive removal of any old table, including shared SERIALs."""
+    cur.execute("""
+        SELECT c.relname, s.seqmax
+        FROM pg_sequence s JOIN pg_class c ON c.oid=s.seqrelid
+        WHERE c.oid=to_regclass(%s) AND c.relnamespace='rank_store'::regnamespace
+          AND s.seqincrement=1 AND s.seqcache=1 AND NOT s.seqcycle
+          AND has_sequence_privilege(s.seqrelid, 'SELECT')
+          AND has_sequence_privilege(s.seqrelid, 'USAGE,UPDATE')
+          AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid='pg_class'::regclass
+                          AND d.objid=c.oid AND d.deptype IN ('a','i','e'))
+    """, (sequence,))
+    row = cur.fetchone()
+    if not row:
+        raise ValueError("missing or dependent snapshot sequence")
+    identity = sql.Identifier("rank_store", row[0])
+    if identity.as_string(cur) != sequence:
+        raise ValueError("noncanonical snapshot sequence")
+    _check_position(cur, source, identity, row[1], legacy=False)
+    return sequence
+
+
+def new_sequence(cur, source):
+    """Only a genuinely new source may start with a fresh ID range."""
+    cur.execute("""
+        SELECT EXISTS (SELECT FROM rank_store.primary_source WHERE source=%s
+            UNION ALL SELECT FROM rank_store.capture WHERE source=%s
+            UNION ALL SELECT FROM rank_store.board_inbox WHERE source=%s
+            UNION ALL SELECT FROM rank_store.current_board WHERE source=%s
+            UNION ALL SELECT FROM rank_store.raw_day WHERE source=%s
+            UNION ALL SELECT FROM public.etl_checkpoint WHERE source=%s)
+    """, (source,) * 6)
+    if cur.fetchone()[0]:
+        raise ValueError("existing history without registered allocator")
+    # Fixed-length name for keys up to PostgreSQL's 63-byte identifier limit.
+    name = "board_" + hashlib.sha256(source.encode()).hexdigest()[:40]
+    sequence = sql.Identifier("rank_store", name)
+    cur.execute(sql.SQL("CREATE SEQUENCE IF NOT EXISTS {} AS bigint").format(sequence))
+    return check_independent(cur, source, sequence.as_string(cur))
+
+
 def check_source(cur, source):
     """Verify rollback shape and sequence head without allocating or repairing IDs."""
     from etl.raw_day import _guard_table
@@ -76,7 +144,7 @@ def check_source(cur, source):
         JOIN pg_namespace n ON n.oid=c.relnamespace
         JOIN pg_attribute a ON a.attrelid=%s::regclass AND a.attname='id'
         LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
-        WHERE n.nspname='public'
+        WHERE n.nspname IN ('public','rank_store')
           AND (c.oid=pg_get_serial_sequence(%s,'id')::regclass OR EXISTS (
                SELECT 1 FROM pg_depend dep WHERE dep.classid='pg_attrdef'::regclass
                AND dep.objid=d.oid AND dep.refclassid='pg_class'::regclass AND dep.refobjid=c.oid))
@@ -90,21 +158,22 @@ def check_source(cur, source):
     if not found:
         raise ValueError("missing or unsupported source sequence")
     namespace, name, maximum = found
-    cur.execute(sql.SQL("""
-        SELECT last_value + is_called::int,
-               greatest(0, (SELECT max(id) FROM {}),
-                        (SELECT last_id FROM public.etl_checkpoint WHERE source=%s),
-                        (SELECT max(source_row_id) FROM rank_store.board_inbox WHERE source=%s),
-                        (SELECT max(source_row_id) FROM rank_store.capture WHERE source=%s),
-                        (SELECT source_row_id FROM rank_store.current_board WHERE source=%s))
-        FROM {}
-    """).format(target, sql.Identifier(namespace, name)), (source,) * 4)
-    next_id, high = cur.fetchone()
-    if not high < next_id <= maximum:
-        raise ValueError("unsafe source sequence position")
+    _check_position(cur, source, sql.Identifier(namespace, name), maximum, legacy=True)
     # A legacy table may use another table's sequence via an exact nextval
     # default. Keep its original allocator. Gaps between local IDs are valid.
     return sql.Identifier(namespace, name).as_string(cur)
+
+
+def check_registered(cur, source):
+    cur.execute("SELECT sequence_name FROM rank_store.primary_source "
+                "WHERE active AND source=%s", (source,))
+    row = cur.fetchone()
+    if row and row[0].startswith('"rank_store".'):
+        return check_independent(cur, source, row[0])
+    sequence = check_source(cur, source)
+    if row and row[0] != sequence:
+        raise ValueError("registered sequence differs from legacy default")
+    return sequence
 
 
 def _restore_rows(cur, source, rows, apply):
@@ -136,10 +205,21 @@ def rollback(cur, source, since, *, apply=False):
 
     lock_source(cur, source)
     cur.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("rank_writer:" + source,))
+    exists = has_legacy_table(cur, source)
+    registered = check_registered(cur, source)
+    if not exists:
+        # Recreate an empty compatibility target only during an explicit rollback.
+        if apply:
+            cur.execute(sql.SQL("""
+                CREATE TABLE {} (id bigint PRIMARY KEY DEFAULT nextval({}::regclass),
+                                 data jsonb, insert_time bigint)
+            """).format(sql.Identifier("public", source), sql.Literal(registered)))
+            exists = True
     if apply:
         cur.execute(sql.SQL("LOCK TABLE ONLY {} IN SHARE ROW EXCLUSIVE MODE NOWAIT")
                     .format(sql.Identifier("public", source)))
-    check_source(cur, source)
+    if exists and check_source(cur, source) != registered:
+        raise ValueError("rollback target has a different sequence")
     cur.execute("SELECT first_row_id,last_row_id,row_count FROM rank_store.primary_source "
                 "WHERE source=%s", (source,))
     boundary = cur.fetchone()
@@ -179,7 +259,7 @@ def rollback(cur, source, since, *, apply=False):
         by_id = {i: (ts, hashlib.sha256(text.encode()).digest()) for i, ts, text in rows}
         if len(rows) != day_count or any(by_id.get(i) != signature for i, signature in expected.items()):
             raise ValueError("missing or changed primary snapshots")
-        restored += _restore_rows(cur, source, rows, apply)
+        restored += _restore_rows(cur, source, rows, apply) if exists else len(rows)
     if apply:
         cur.execute("UPDATE rank_store.primary_source SET active=false WHERE source=%s", (source,))
     return restored
@@ -207,12 +287,12 @@ def main(argv=None):
             conn.set_session(readonly=not args.apply)
             with conn, conn.cursor() as cur:
                 check_schema(cur)
-                sources = get_sources(cur)
+                sources = get_sources(cur, include_primary=True)
                 cur.execute("SELECT source FROM rank_store.primary_source "
                             "UNION SELECT source FROM rank_store.board_inbox")
                 tracked = {row[0] for row in cur.fetchall()}
                 if tracked.difference(sources):
-                    raise ValueError("missing legacy source table")
+                    raise ValueError("missing source registration")
                 if args.source and args.source not in sources:
                     raise ValueError("unknown source")
             total = 0
@@ -220,7 +300,7 @@ def main(argv=None):
                 with conn, conn.cursor() as cur:
                     cur.execute("SET LOCAL statement_timeout='60s'")
                     if args.action == "check":
-                        check_source(cur, source)
+                        check_registered(cur, source)
                     else:
                         count = rollback(cur, source, args.since, apply=args.apply)
                         total += count
