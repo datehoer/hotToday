@@ -131,8 +131,9 @@ class NewsReader:
                         if self._guest_jar is None:
                             self._guest_jar = aiohttp.CookieJar(quote_cookie=False)
                         options["guest_jar"] = self._guest_jar
-                    return await transport.fetch(url, allowed=allowed, max_bytes=max_bytes,
-                                                 before_request=self._pace, **options)
+                    with network.publisher_route(self.source, stage):
+                        return await transport.fetch(url, allowed=allowed, max_bytes=max_bytes,
+                                                     before_request=self._pace, **options)
                 return await self._read(url, allowed, max_bytes, options)
         except TimeoutError:
             self.stopped = True

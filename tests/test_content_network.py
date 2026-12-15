@@ -26,6 +26,74 @@ def page(url, text):
 
 
 class NetworkTests(unittest.IsolatedAsyncioTestCase):
+    async def test_publisher_routes_isolate_fixed_details_from_feed_api_and_other_tasks(self):
+        from urllib.parse import unquote
+        from collector.priority import articles, economics
+
+        rss = articles.INDEX["ars_ai"]
+        article = "https://arstechnica.com/ai/2026/12/sample/"
+        config = dict(HOT_PROXY_URL="http://worker:p%40ss@127.0.0.1:6666",
+                      HOTDAY_ARS_SUBPOOL_NODE="1234abcdef", HOTDAY_BLS_SUBPOOL_NODE="abcd012345")
+        seen = {}
+
+        async def read(url, *args, **kwargs):
+            await asyncio.sleep(0)
+            route = transport._options(url)[1]
+            proxy = network.subpool() if route == "subpool" else None
+            seen[url] = (route, unquote(proxy.username) if proxy else None)
+            if proxy:
+                self.assertEqual((proxy.password, proxy.port), ("p%40ss", 6666))
+            return page(url, "<p>Available</p>")
+
+        async def fetch(source, url, stage, route="default", probe=False):
+            with network.using(network.Policy(route=route), probe=probe) as activity:
+                reader = news_reader.NewsReader(source)
+                await reader.fetch(url, allowed=lambda u: u == url, stage=stage)
+                self.assertEqual(activity.attempts[0]["route"], seen[url][0])
+                self.assertNotIn("abcdef", repr(activity.summary()))
+                self.assertNotIn("p%40ss", repr(activity.summary()))
+                self.assertEqual(network.subpool().username, "worker")
+
+        with patch.dict(os.environ, config), patch.object(transport, "_read", side_effect=read):
+            await asyncio.gather(fetch("ars_ai", rss, "index", "subpool"),
+                                 fetch("ars_ai", article, "detail"),
+                                 fetch("bls", economics.BLS_DIRECTORY, "index"),
+                                 fetch("bls_data", transport.BLS_API + "LNS14000000", "dataset"))
+            self.assertEqual(seen[rss], ("direct", None))
+            self.assertEqual(seen[article], ("subpool", "worker+1234abcdef"))
+            self.assertEqual(seen[economics.BLS_DIRECTORY], ("subpool", "worker+abcd012345"))
+            self.assertEqual(seen[transport.BLS_API + "LNS14000000"], ("subpool", "worker"))
+            await fetch("bls", economics.BLS_DIRECTORY, "index", "direct")
+            self.assertEqual(seen[economics.BLS_DIRECTORY], ("direct", None))
+            await fetch("ars_ai", rss, "index", "subpool", probe=True)
+            self.assertEqual(seen[rss], ("subpool", "worker"))
+
+    async def test_invalid_fixed_node_fails_without_falling_back_or_exposing_credentials(self):
+        url = "https://arstechnica.com/ai/2026/12/sample/"
+        with (
+            patch.dict(os.environ, HOT_PROXY_URL="http://worker:p%40ss@127.0.0.1:6666",
+                       HOTDAY_ARS_SUBPOOL_NODE="invalid/node"),
+            patch.object(transport, "_addresses", return_value={("8.8.8.8", socket.AF_INET)}),
+            patch.object(transport, "_read_curl") as read,
+            network.using(network.Policy()) as activity,
+        ):
+            with self.assertRaisesRegex(transport.FetchError, "subpool_unconfigured"):
+                await news_reader.NewsReader("ars_ai").fetch(url, allowed=lambda u: u == url)
+            read.assert_not_called()
+            self.assertEqual(network.subpool().username, "worker")
+            self.assertEqual(len(activity.attempts), 1)
+            self.assertNotIn("invalid/node", str(activity.summary()))
+            self.assertEqual(transport._options(url), ("curl_cffi", "direct"))
+
+    def test_bls_catalog_transport_does_not_change_api_profile(self):
+        for path in ("bls/newsrels.htm", "news.release/cpi.toc.htm", "news.release/empsit.nr0.htm",
+                     "news.release/pdf/empsit.pdf", "feed/cpi.rss"):
+            url = "https://www.bls.gov/" + path
+            self.assertEqual(transport._options(url), ("curl_cffi", "direct"))
+            self.assertEqual(transport._profile(url, "curl_cffi"), ("chrome", True))
+        self.assertEqual(transport._profile(transport.BLS_API, "curl_cffi"), (None, False))
+        self.assertEqual(transport._options("https://www.bls.gov/bls/newsrels.htm?other=1")[0], "aiohttp")
+
     def test_ars_human_check_is_distinct_from_generic_method_error(self):
         url = "https://arstechnica.com/ai/2026/12/sample/"
         self.assertEqual(transport._http_error(url, 405, {}).reason, "http_405")

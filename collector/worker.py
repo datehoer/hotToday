@@ -142,7 +142,9 @@ def finish(conn, run, raw, board, rows, stats):
         # Some registered feeds intentionally return leads. A board with failed details
         # must not satisfy the next full refresh just because the ranking list worked.
         if run["details"]:
-            stats["details_ok"] = bool(counts["stored"] and (counts["bodies"] or not board))
+            # Failed detail requests can still leave valid leads. Keep the last full batch available.
+            needs_body = bool(board) or key in ("ars_ai", "bls")
+            stats["details_ok"] = bool(counts["stored"] and (counts["bodies"] or not needs_body))
             if not counts["stored"] and board and not errors:
                 errors.append({"stage": "detail", "reason": "empty"})
         stored_kinds = Counter(row.get("article_kind", "article") for row in saved)

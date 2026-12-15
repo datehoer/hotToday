@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+from collector import network
 from collector.article_cleanup import feed_summary, strip_ads
 
 from .common import clean, html, links, paragraphs, published, table_text, tables_of
@@ -177,9 +178,7 @@ async def news(run, url):
                 item.update(credit="Qwen Team", post_id=target.split("id=")[1], feed_channel="qwen_research")
         if run.source == "ars_ai":
             item["feed_channel"] = "ars_ai"
-            if not url:
-                # Scheduled and manual source refreshes only read the public feed.
-                # A user-requested single article is a separate, allowlisted operation.
+            if not url and (not run.details or not network.publisher_node("ars_ai")):
                 item.update(kind="lead", report_type="unverified", lead_reason="rss_only")
                 run.add(target, **item)
                 continue
@@ -194,7 +193,11 @@ async def news(run, url):
                     run.error("parse", problem, response.url, response.status)
                 target = response.url
             else:
-                blocked = run.reader.stopped or run.errors[-1]["status"] in (401, 403, 405, 429)
+                error = run.errors[-1]
+                blocked = run.reader.stopped or error["status"] in (401, 403, 405, 429)
+                if run.source == "ars_ai" and error["reason"] in (
+                        "subpool_unconfigured", "subpool_auth", "subpool_connect", "timeout", "network"):
+                    blocked = True
                 if url and not item.get("title"):
                     # A failed lookup has no feed fields. Preserve the actual request error alone.
                     continue

@@ -106,8 +106,11 @@ docker compose -f docker-compose.yml -f docker-compose.collector.yml stop hottod
 ```
 
 - 客户端可选 `default`、`aiohttp`、`curl_cffi`。出口可选 `default`、`direct`、`subpool`。超时可填 3 至 60 秒，额外重试 0 至 2 次。未提供的字段保持原值。恢复默认发送 `{"client":"default","route":"default","timeout_seconds":null,"retries":null}`。
-- 文章通常使用 aiohttp。BLS 两个 Atom 索引、Ars AI、印度快报、METI、MAS 默认使用 curl_cffi，其中 METI 和 MAS 使用 Chrome 配套请求头。六家来源的[网络实测和重试说明](content-network-check.md#重试和广告清理)记录了默认等待时间和停止条件。出口仍默认直连。热榜两个选项都默认时使用原插件。只指定出口时，JSON 榜单使用 curl_cffi，其余可切换榜单使用 aiohttp。专用插件保留会话和原有出口，超时控制单次插件调用。带许可或密钥的 SEC、CNA 和 Artificial Analysis 不参与对照测试。
+- 文章通常使用 aiohttp。BLS 新闻目录、RSS、正文和 PDF、Ars AI、印度快报、METI、MAS 默认使用 curl_cffi，其中 BLS 新闻站、METI 和 MAS 使用 Chrome 配套请求头。六家来源的[网络实测和重试说明](content-network-check.md#重试和广告清理)记录了默认等待时间和停止条件。未单独指定出口的普通新闻源默认直连。热榜两个选项都默认时使用原插件。只指定出口时，JSON 榜单使用 curl_cffi，其余可切换榜单使用 aiohttp。专用插件保留会话和原有出口，超时控制单次插件调用。带许可或密钥的 SEC、CNA 和 Artificial Analysis 不参与对照测试。
 - 在 API、worker 和整点进程中统一配置 `HOT_PROXY_URL` 或 `config.PROXIES["subpool"]`，环境变量优先。使用带端口的 HTTP 代理地址。后台只显示是否配置，连接和认证状态由实际请求验证。目标 HTTPS 连接保留域名和证书检查，代理只接收已校验的公网地址。不允许从接口传入测试网址、请求头、代理地址或密码。指定代理不可用时该请求失败。
+- 仅在 worker 的私有环境文件中设置固定节点。同机部署使用 `hot-rank-web/.env.scraper.local`，修改后重新创建 worker。节点值为十位十六进制标识，基础代理配置仍使用原用户名。客户端保留现有密码和端口，监控只记录 `direct` 或 `subpool`。代理认证链路需使用可信网络。
+- `HOTDAY_ARS_SUBPOOL_NODE` 仅供 Ars 单篇与批量正文使用。实际采集固定直连 RSS，详情只走该节点，优先于来源的通用出口选项。未配置时批量仅保留摘要，单篇详情无法使用。节点连接或认证失败后不切换其他出口。
+- `HOTDAY_BLS_SUBPOOL_NODE` 仅供 BLS 新闻目录、订阅、新闻稿及附件使用。未配置时沿用来源的出口选项，默认直连。显式选择直连时不使用此节点。`bls_data` 的注册查询和原有出口策略保持独立。网络对照测试仍按指定组合运行，不使用这两个节点值。
 - 对照测试独立排队。每个来源只保留最近一次测试，状态为 `queued`、`running`、`done` 或 `failed`。与同一来源的采集队列共用锁。重复提交在任务执行中及完成后 30 秒内返回 `accepted=false`。worker 中断时，下一次领取会标记测试失败，避免重复发送。测试结果不参与榜单、正文、缓存、质量指标或自动修复。
 - 四组按直连和代理分别测试两个客户端。每组只发一次请求，超时 10 秒，无重试，不跟随跳转。未配置代理时跳过对应两组。遇到 HTTP 401、403、429、451 或识别到验证页时，停止剩余组合。结果只记录来源主机、客户端、出口、状态、耗时、字节和解析条数等诊断字段。测试不修改正式设置。
 - `scope=index` 只测首个列表请求，最多返回 5 条的计数。多步骤数据源可能需要后续请求才能产生条目。`board` 走榜单的首个请求与解析器。`homepage` 只检查指定的公开首页，无法代表专用插件成功。`unavailable` 表示不提供测试。核对实际正文时，应另行执行正式采集并查看历史。

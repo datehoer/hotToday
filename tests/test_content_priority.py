@@ -40,7 +40,8 @@ def workbook():
 
 class Priority(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, HOTDAY_BLS_API_KEY=""))
+        self.enterContext(patch.dict(os.environ, HOTDAY_BLS_API_KEY="",
+                                     HOTDAY_ARS_SUBPOOL_NODE="", HOTDAY_BLS_SUBPOOL_NODE=""))
         self.pages = {}
         self.calls = []
 
@@ -200,6 +201,37 @@ class Priority(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["article_credit"], "Writer Example")
         self.assertEqual(rows[0]["summary"], "Teaser from the public feed.")
         self.assertEqual(rows[1]["summary"], "Preview only")
+
+    async def test_ars_rss_direct_details_fixed_and_stop_on_verification(self):
+        urls = [f"https://arstechnica.com/ai/2026/12/a{i}/" for i in range(3)]
+        index = articles.INDEX["ars_ai"]
+        self.pages[index] = feed(*urls)
+        self.pages[urls[0]] = """<article><h1>Example</h1><div class="post-content">
+            <p>Public news story</p><div class="ad"><p>Buy now</p></div></div></article>"""
+        self.pages[urls[1]] = transport.FetchError("challenge", urls[1], 405)
+        with patch.dict(os.environ, HOTDAY_ARS_SUBPOOL_NODE="abcd012345"):
+            rows, stats = await self.get("ars_ai")
+            self.assertEqual([u for u, _ in self.calls], [index, *urls[:2]])
+            self.assertEqual((stats["article"], stats["lead"], stats["challenge"]), (1, 2, 1))
+            self.assertEqual(rows[0]["content"], "Public news story")
+            self.assertEqual(rows[0]["summary"], "Preview only")
+            self.assertEqual([r["lead_reason"] for r in rows[1:]], ["challenge", "challenge"])
+            self.assertTrue(all(r["summary"] and not r["content"] for r in rows[1:]))
+            self.calls.clear()
+            rows, stats = await self.get("ars_ai", include_details=False)
+            self.assertEqual([u for u, _ in self.calls], [index])
+            self.assertTrue(all(r["lead_reason"] == "rss_only" for r in rows))
+
+    async def test_ars_fixed_proxy_failure_keeps_feed_and_stops_batch(self):
+        urls = [f"https://arstechnica.com/ai/2026/12/a{i}/" for i in range(3)]
+        index = articles.INDEX["ars_ai"]
+        self.pages[index] = feed(*urls)
+        self.pages[urls[0]] = transport.FetchError("subpool_auth", urls[0])
+        with patch.dict(os.environ, HOTDAY_ARS_SUBPOOL_NODE="abcd012345"):
+            rows, stats = await self.get("ars_ai")
+        self.assertEqual([u for u, _ in self.calls], [index, urls[0]])
+        self.assertEqual((stats["lead"], stats["subpool_auth"]), (3, 1))
+        self.assertTrue(all(r["lead_reason"] == "subpool_auth" for r in rows))
 
     async def test_ars_explicit_reprint_paywall_and_access_error(self):
         target = "https://arstechnica.com/ai/2026/12/story/"
@@ -449,7 +481,69 @@ results:
             rows, stats = await self.get("bls", url=url)
             self.assertEqual((rows, stats["unexpected_report"]), ([], 1))
 
+    async def test_bls_directory_follows_only_published_same_series_links(self):
+        root = "https://www.bls.gov/news.release/"
+        toc, cpi, emp = (root + k for k in ("cpi.toc.htm", "cpi.nr0.htm", "empsit.nr0.htm"))
+        self.pages[economics.BLS_DIRECTORY] = """
+            <a href="/news.release/cpi.toc.htm">CPI</a>
+            <a href="https://example.invalid/news.release/cpi.nr0.htm">Bad</a>
+            <a href="/news.release/pdf/cpi.pdf">PDF</a>
+            <a href="/news.release/cpi.toc.htm">Duplicate</a>
+            <a href="/news.release/empsit.nr0.htm">Jobs</a>
+            <a href="/news.release/ppi.nr0.htm">Unrelated</a>"""
+        self.pages[toc] = """<a href="cpi.t01.htm">Table</a><a href="empsit.nr0.htm">Other</a>
+            <a href="cpi.nr0.htm?key=never">Wrong</a><a href="cpi.nr0.htm">Summary</a>"""
+        self.pages[cpi] = """<div id="bodytext"><pre>8:30 a.m. (ET) Thursday, December 10, 2026
+            CONSUMER PRICE INDEX - NOVEMBER 2026</pre><table><tr><td>November</td><td>42</td></tr></table>
+            <a href="pdf/cpi.pdf">PDF</a></div>"""
+        self.pages[emp] = """<div id="bodytext"><pre>8:30 a.m. (ET) Friday, December 4, 2026
+            THE EMPLOYMENT SITUATION - NOVEMBER 2026</pre></div>"""
+        rows, stats = await self.get("bls", limit=2)
+        self.assertEqual([u for u, _ in self.calls], [economics.BLS_DIRECTORY, toc, cpi, emp])
+        self.assertEqual([r["period"] for r in rows], ["2026-11"] * 2)
+        self.assertEqual([r["feed_channel"] for r in rows], ["bls_cpi", "bls_empsit"])
+        self.assertEqual((stats["article"], stats["errors"]), (2, []))
+        self.assertEqual(len(rows[0]["attachments"]), 1)
+        self.assertEqual(rows[0]["tables"][0]["rows"], [["November", "42"]])
+        self.assertFalse(priority.accepts("bls", toc))
+        self.assertFalse(priority.accepts("bls", economics.BLS_DIRECTORY))
+        # A moving current URL and a dated archive can identify the same event.
+        old = root + "archives/cpi_11102026.htm"
+        self.pages[old] = '<div id="bodytext"><pre>CONSUMER PRICE INDEX - OCTOBER 2026</pre></div>'
+        self.pages[economics.BLS_FEEDS["cpi"]] = feed(root + "archives/cpi_12102026.htm", old)
+        self.pages[economics.BLS_FEEDS["empsit"]] = feed(root + "archives/empsit_12042026.htm")
+        rows, stats = await self.get("bls", limit=3)
+        self.assertEqual([r["hot_url"] for r in rows], [cpi, emp, old])
+        self.assertEqual(stats["attempted"], 3)
+        self.assertEqual(rows[-1]["attachments"], [])
+
+    async def test_bls_one_item_uses_latest_link_in_directory_order(self):
+        root = "https://www.bls.gov/news.release/"
+        self.pages[economics.BLS_DIRECTORY] = """
+            <a href="/news.release/empsit.nr0.htm">Latest release</a>
+            <a href="/news.release/cpi.nr0.htm">Other report</a>"""
+        self.pages[root + "empsit.nr0.htm"] = (
+            '<div id="bodytext"><pre>THE EMPLOYMENT SITUATION - NOVEMBER 2026</pre></div>')
+        rows, stats = await self.get("bls", limit=1)
+        self.assertEqual([r["feed_channel"] for r in rows], ["bls_empsit"])
+        self.assertEqual(stats["errors"], [])
+        self.assertEqual([u for u, _ in self.calls], [economics.BLS_DIRECTORY, root + "empsit.nr0.htm"])
+
+    async def test_bls_missing_directory_target_uses_feed_without_guessing(self):
+        root = "https://www.bls.gov/news.release/"
+        self.pages[economics.BLS_DIRECTORY] = '<a href="/news.release/cpi.toc.htm">CPI</a>'
+        self.pages[root + "cpi.toc.htm"] = '<a href="empsit.nr0.htm">Wrong series</a>'
+        for key, url in economics.BLS_FEEDS.items():
+            self.pages[url] = feed(root + "archives/" + key + "_12102026.htm")
+        rows, stats = await self.get("bls", include_details=False)
+        self.assertEqual(stats["missing_cpi"], 1)
+        self.assertEqual(stats["missing_empsit"], 1)
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all(r["article_kind"] == "lead" for r in rows))
+        self.assertFalse(any(u.endswith(".nr0.htm") for u, _ in self.calls))
+
     async def test_bls_rss_reports_and_blocked_channel(self):
+        self.pages[economics.BLS_DIRECTORY] = 503
         address = "https://www.bls.gov/news.release/cpi.nr0.htm"
         self.pages[economics.BLS_FEEDS["cpi"]] = feed(address)
         self.pages[economics.BLS_FEEDS["empsit"]] = 403
@@ -495,6 +589,7 @@ results:
         self.assertNotIn(ua, json.dumps(rows))
 
     async def test_bls_atom_keeps_alternate_link_and_does_not_retry_refusal(self):
+        self.pages[economics.BLS_DIRECTORY] = 503
         for name, url in economics.BLS_FEEDS.items():
             stamp = "2026-12-10T08:00:44.161-05:00"
             detail = f"https://www.bls.gov/news.release/archives/{name}_12102026.htm"
@@ -505,7 +600,7 @@ results:
               </entry></feed>"""
             self.pages[detail] = 403
         rows, stats = await self.get("bls")
-        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(len(self.calls), 4)
         self.assertEqual(stats["skipped_after_refusal"], 1)
         self.assertEqual({r["feed_channel"] for r in rows}, {"bls_cpi", "bls_empsit"})
         self.assertEqual(rows[0]["feed_published_at"], "2026-12-10T08:00:44.161000-05:00")

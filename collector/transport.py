@@ -158,7 +158,11 @@ class _Connector(aiohttp.TCPConnector):
         return conn
 
 
-# Retain the existing default only for the two registered Atom feeds.
+# The BLS API is a separate host with its own registered POST and routing policy.
+BLS_NEWS = re.compile(
+    r"https://www\.bls\.gov/(?:bls/newsrels\.htm|feed/(?:cpi|empsit)\.rss|news\.release/"
+    r"(?:pdf/(?:cpi|empsit)\.pdf|(?:archives/(?:cpi|empsit)_\d{8}|(?:cpi|empsit)\.(?:nr0|toc))\.htm))"
+)
 BLS_TYPES = frozenset({"application/atom+xml", "application/rss+xml", "application/xml", "text/xml"})
 BLS_INDEXES = frozenset({"https://www.bls.gov/feed/cpi.rss", "https://www.bls.gov/feed/empsit.rss"})
 BLS_API = "https://api.bls.gov/publicAPI/v2/timeseries/data/"
@@ -173,7 +177,9 @@ CHROME_HEADERS = frozenset({CURL_NEWS_HOSTS["meti"], CURL_NEWS_HOSTS["mas"]})
 
 def _profile(url, client):
     host = urlsplit(url).hostname
-    chrome = client == "curl_cffi" and (url in BLS_INDEXES or host in CURL_NEWS_HOSTS.values())
+    if client == "curl_cffi" and BLS_NEWS.fullmatch(url):
+        return "chrome", True
+    chrome = client == "curl_cffi" and host in CURL_NEWS_HOSTS.values()
     return ("chrome" if chrome else None), bool(chrome and host in CHROME_HEADERS)
 
 
@@ -350,7 +356,7 @@ def _options(url):
     policy = network.effective()
     client = policy.client
     if client == "default":
-        curl = url in BLS_INDEXES or urlsplit(url).hostname in CURL_NEWS_HOSTS.values()
+        curl = BLS_NEWS.fullmatch(url) or urlsplit(url).hostname in CURL_NEWS_HOSTS.values()
         client = "curl_cffi" if curl else "aiohttp"
     route = policy.route
     if route == "default" and url.startswith(BLS_API) and network.subpool():
@@ -518,10 +524,7 @@ async def _request(url, headers, types, max_bytes, timeout, guest, bls_series, *
                 mode = "custom"
             # Only BLS's fixed public paths are useful for distinguishing CPI and employment.
             resource = None
-            if host == "www.bls.gov" and re.fullmatch(
-                r"/(?:feed/(?:cpi|empsit)\.rss|news\.release/(?:pdf/(?:cpi|empsit)\.pdf|"
-                r"(?:archives/(?:cpi|empsit)_\d{8}|(?:cpi|empsit)\.nr0)\.htm))", urlsplit(url).path
-            ):
+            if BLS_NEWS.fullmatch(url):
                 resource = urlsplit(url).path
             activity.record(stage=stage, host=host, resource=resource, client=engine, route=route, profile=profile,
                             default_headers=defaults if engine == "curl_cffi" else None,

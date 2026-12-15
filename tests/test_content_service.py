@@ -40,7 +40,10 @@ class Boundaries(unittest.TestCase):
         self.assertTrue(quality.stale(q))
         self.assertEqual(q["latest_publication"], old)
         self.assertFalse(quality.stale({"review_days": 1, "latest_publication": None}))
-        q = quality.describe({**run, "source": "ars_ai"}, [lead], None, [])
+        ars = {**run, "source": "ars_ai"}
+        self.assertEqual(quality.describe(ars, [lead], None, [])["detail"], "restricted")
+        self.assertEqual(quality.describe(ars, [example()], None, [])["detail"], "ok")
+        q = quality.describe(ars, [{**lead, "lead_reason": "rss_only"}], None, [])
         self.assertEqual((q["content"], q["detail"]), ("summary", "not_requested"))
 
     def test_strict_address_and_routes(self):
@@ -539,6 +542,27 @@ class Database(unittest.TestCase):
             scope="collection",
         )
         self.assertEqual(snap["report"]["written"], 0)
+
+    def test_ars_failed_details_keep_previous_body_and_new_feed_observation(self):
+        self.catalog["ars_ai"] = dict(self.catalog["demo"], source="ars_ai")
+        registry.providers.return_value["ars_ai"] = self.site
+        with db.transaction() as cur:
+            db.sync_sources(cur, self.catalog)
+        self.submit(sources=["ars_ai"])
+        worker.once()
+        self.site.collect.return_value = (
+            [example(article_kind="lead", summary="Only a preview", content="", lead_reason="challenge")],
+            {"errors": [{"stage": "detail", "reason": "challenge", "status": 405}]},
+        )
+        later = self.submit(sources=["ars_ai"], mode="force")
+        worker.once()
+        latest = self.call("GET", "/sources/ars_ai/latest")
+        self.assertFalse(latest["stats"]["details_ok"])
+        self.assertEqual(latest["stats"]["quality"]["detail"], "failed")
+        self.assertEqual(latest["items"][0]["article_kind"], "article")
+        run = self.call("GET", "/collections/" + later["collection_id"] + "/results")["runs"][0]
+        self.assertEqual(run["result"]["items"][0]["article_kind"], "lead")
+        self.assertEqual(run["result"]["items"][0]["summary"], "Only a preview")
 
     def test_board_only_and_details_are_independent(self):
         registry.providers.return_value["yna"] = self.site

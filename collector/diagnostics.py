@@ -21,7 +21,7 @@ def capabilities(source):
         route = "subpool"
     default_client = "curl_cffi" if source in transport.CURL_NEWS_HOSTS else "aiohttp"
     if source == "bls":
-        default_client = "curl_cffi + aiohttp"
+        default_client = "curl_cffi"
     scope = "index"
     if spec["public_board"] and spec["enabled"]:
         import plugins

@@ -1,12 +1,13 @@
 """Request-scoped choices and counters shared by workers and legacy rounds."""
 
 import os
+import re
 import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from urllib.parse import urlsplit
+from dataclasses import dataclass, field, replace
+from urllib.parse import quote, unquote, urlsplit
 
 
 @dataclass(frozen=True)
@@ -103,9 +104,38 @@ def board_policy(policy):
         _board_policy.reset(token)
 
 
+# Per-fetch override. Keep credentials in the worker's existing proxy configuration.
+_news_route = ContextVar("news_route", default=None)
+
+
+def publisher_node(source):
+    name = {"ars_ai": "HOTDAY_ARS_SUBPOOL_NODE", "bls": "HOTDAY_BLS_SUBPOOL_NODE"}.get(source)
+    return os.getenv(name, "").strip() if name else ""
+
+
+@contextmanager
+def publisher_route(source, stage):
+    route = None
+    if source == "ars_ai":
+        # Never send the feed to the pool, or a detail to a random node.
+        route = ("direct", "") if stage == "index" else ("subpool", publisher_node(source))
+    elif source == "bls" and effective().route != "direct" and (node := publisher_node(source)):
+        route = ("subpool", node)
+    if route is None:
+        yield
+        return
+    token = _news_route.set(route)
+    try:
+        yield
+    finally:
+        _news_route.reset(token)
+
+
 def effective():
     activity = current()
-    return _board_policy.get() or (activity.policy if activity else Policy())
+    policy = _board_policy.get() or (activity.policy if activity else Policy())
+    route = _news_route.get()
+    return replace(policy, route=route[0]) if route else policy
 
 
 def current():
@@ -141,6 +171,15 @@ def subpool():
             and not p.query
             and not p.fragment
         ):
+            route = _news_route.get()
+            if route and route[0] == "subpool":
+                node = route[1]
+                user = unquote(p.username or "")
+                if not re.fullmatch(r"[0-9a-fA-F]{10}", node) or not user or "+" in user or not p.password:
+                    return None
+                # Preserve the existing encoded password, host and port byte for byte.
+                login = quote(user + "+" + node, safe="")
+                return p._replace(netloc=login + ":" + p.netloc.split(":", 1)[1])
             return p
     except ValueError:
         pass
