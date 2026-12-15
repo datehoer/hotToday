@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from psycopg2 import sql
 
 from api.main import app
-from collector import articles, db, jobs, registry, scheduler, transport, worker
+from collector import articles, db, jobs, quality, registry, scheduler, transport, worker
 
 URI = "https://example.org/news/one"
 PREFIX = "/internal/v1"
@@ -27,6 +27,22 @@ NOW = datetime.now(UTC)
 
 
 class Boundaries(unittest.TestCase):
+    def test_quality_recognizes_clean_partial_and_stale_publications(self):
+        run = dict(source="nature_news", url="", details=True)
+        lead = example(article_kind="lead", content="", summary="Teaser", lead_reason="restricted")
+        errors = [{"stage": "detail", "reason": "restricted"}]
+        q = quality.describe(run, [lead, example()], None, errors)
+        self.assertEqual((q["detail"], q["restricted"], q["issues"], q["summaries"]), ("ok", 1, 0, 1))
+        self.assertEqual(quality.describe(run, [lead], None, errors)["detail"], "restricted")
+        old = (NOW.date() - timedelta(days=15)).isoformat()
+        q = quality.describe({**run, "source": "meti"},
+                             [example(article_published_at=None, article_date=old)], None, [])
+        self.assertTrue(quality.stale(q))
+        self.assertEqual(q["latest_publication"], old)
+        self.assertFalse(quality.stale({"review_days": 1, "latest_publication": None}))
+        q = quality.describe({**run, "source": "ars_ai"}, [lead], None, [])
+        self.assertEqual((q["content"], q["detail"]), ("summary", "not_requested"))
+
     def test_strict_address_and_routes(self):
         for ip in ("::ffff:127.0.0.1", "127.0.0.1", "192.168.1.1", "::1", "224.0.0.1", "0.0.0.0"):
             self.assertFalse(transport._public(ip))
@@ -315,6 +331,44 @@ class Database(unittest.TestCase):
         )
         self.assertTrue(self.call("GET", "/quality?days=3")["items"])
 
+    def test_success_windows_route_history_and_saved_summary(self):
+        # Count completed source refreshes by finish time. Exclude single URLs,
+        # work in progress and all runs older than seven days.
+        with db.transaction() as cur:
+            cur.execute("""INSERT INTO content.collection_run(source,url,details,item_limit,state,finished_at)
+                         VALUES ('demo','',true,1,'failed',now()-interval '1 hour'),
+                                ('demo','',true,1,'ok',now()-interval '25 hours'),
+                                ('demo','',true,1,'failed',now()-interval '8 days'),
+                                ('demo',%s,true,1,'failed',now())""", (URI,))
+        self.submit(mode="force")
+        queued = self.call("GET", "/sources/demo")
+        self.assertEqual(queued["reliability"], dict(runs_24h=1, ok_24h=0, runs_7d=2, ok_7d=1))
+
+        async def collect(*args, **kwargs):
+            await transport.fetch(URI, allowed=lambda u: u == URI, stage="index", retries=1)
+            return [example(article_kind="lead", content="", summary="Public summary",
+                            lead_reason="restricted")], {"errors": [{"stage": "detail", "reason": "restricted"}]}
+
+        self.site.collect.side_effect = collect
+        with (patch.object(transport, "_read", side_effect=[
+                transport.FetchError("timeout", URI), transport.Response(b"body", "body", URI, 200, {})]),
+              patch.object(asyncio, "sleep", AsyncMock())):
+            self.assertTrue(worker.once())
+        latest = self.call("GET", "/sources/demo/latest?include=metadata")
+        self.assertEqual(latest["reliability"], dict(runs_24h=2, ok_24h=1, runs_7d=3, ok_7d=2))
+        self.assertEqual(latest["status"], "partial")
+        self.assertEqual(latest["items"][0]["summary"], "Public summary")
+        self.assertNotIn("content", latest["items"][0])
+        self.assertEqual(latest["stats"]["quality"]["content"], "summary")
+        self.assertEqual(latest["stats"]["quality"]["summaries"], 1)
+        self.assertNotIn("attempts", latest["stats"]["network"])
+        history = self.call("GET", "/sources/demo/history")["items"][0]["stats"]
+        self.assertEqual(history["network"]["attempts"][0]["reason"], "timeout")
+        route, = self.call("GET", "/sources/demo/network")["routes_7d"]
+        self.assertEqual((route["route"], route["requests"], route["ok"], route["connection_errors"]),
+                         ("direct", 2, 1, 1))
+        self.assertEqual(self.call("GET", "/quality?sources=demo")["items"][0]["summaries"], 1)
+
     def test_versioned_freeze_and_filters(self):
         job = self.submit()
         params = {
@@ -461,7 +515,7 @@ class Database(unittest.TestCase):
         self.assertEqual(run["stats"]["stored"], 1)
         self.assertEqual(run["stats"]["errors"][0]["stage"], "store")
         self.site.collect.return_value = (
-            [example(content="", article_kind="lead", lead_reason="restricted")],
+            [example(content="", article_kind="lead", lead_reason="restricted", summary="Only a preview")],
             {},
         )
         later = self.submit(mode="force")
@@ -470,6 +524,7 @@ class Database(unittest.TestCase):
             "result"
         ]["items"][0]
         self.assertEqual(observation["article_kind"], "lead")
+        self.assertEqual(observation["summary"], "Only a preview")
         self.assertFalse(observation.get("content"))
         self.assertEqual(
             self.call("GET", "/articles?include=content")["items"][0]["content"], example()["content"]
@@ -560,9 +615,11 @@ class CatalogTest(unittest.TestCase):
     def test_source_membership_and_visibility(self):
         from collector import expansion, press, priority
 
-        self.assertEqual([len(m.SOURCES) for m in (press, priority, expansion)], [33, 9, 19])
+        self.assertEqual([len(m.SOURCES) for m in (press, priority, expansion)], [33, 10, 20])
         providers = registry.providers()
-        self.assertEqual(len(providers), 61)
+        self.assertEqual(len(providers), 63)
+        self.assertTrue(registry.permitted("bls_data", "https://api.bls.gov/publicAPI/v2/timeseries/data/LNS14000000"))
+        self.assertIn("nature_research", registry.select(group="feeds"))
         specs = registry.catalog()
         self.assertNotIn("deepmind", registry.select(group="boards"))
         self.assertIn("deepmind", registry.select(group="press_global"))

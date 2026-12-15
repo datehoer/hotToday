@@ -1,6 +1,7 @@
 """Request-scoped choices and counters shared by workers and legacy rounds."""
 
 import os
+import threading
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -16,6 +17,43 @@ class Policy:
     retries: int | None = None
 
 
+class DirectSession:
+    """One idle curl handle per run. Never close a borrowed handle on task cancellation."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.idle = None
+        self.closed = False
+
+    @contextmanager
+    def borrow(self, factory, host, addresses, options):
+        key = (host, frozenset(addresses))
+        with self.lock:
+            idle, self.idle = self.idle, None
+        if idle and idle[0] != key:
+            idle[1].close()
+            idle = None
+        client = idle[1] if idle else factory(trust_env=False, use_thread_local_curl=False, curl_options=options)
+        try:
+            client.curl_options = options
+            yield client
+            client.cookies.clear()
+            with self.lock:
+                if not self.closed and self.idle is None:
+                    self.idle = (key, client)
+                    client = None
+        finally:
+            if client is not None:
+                client.close()
+
+    def close(self):
+        with self.lock:
+            self.closed = True
+            idle, self.idle = self.idle, None
+        if idle:
+            idle[1].close()
+
+
 @dataclass
 class Activity:
     policy: Policy = field(default_factory=Policy)
@@ -27,6 +65,14 @@ class Activity:
     reason: str | None = None
     host: str | None = None
     paths: set[str] = field(default_factory=set)
+    retry_reasons: dict[str, int] = field(default_factory=dict)
+    attempts: list[dict] = field(default_factory=list)
+    session: DirectSession = field(default_factory=DirectSession, repr=False)
+
+    def record(self, **fields):
+        # A large feed or redirect chain must not make the stored run unbounded.
+        if len(self.attempts) < 128:
+            self.attempts.append(fields)
 
     def summary(self):
         return {
@@ -35,6 +81,8 @@ class Activity:
             "status": self.status,
             "bytes": self.size,
             "paths": sorted(self.paths),
+            "retry_reasons": self.retry_reasons.copy(),
+            "attempts": list(self.attempts),
             "host": self.host,
             "reason": self.reason,
         }
@@ -72,6 +120,7 @@ def using(policy, *, probe=False):
         yield activity
     finally:
         _current.reset(token)
+        activity.session.close()
 
 
 def subpool():

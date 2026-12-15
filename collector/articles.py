@@ -159,6 +159,10 @@ def present(v, full=True, tables=True):
             "lead_reason",
             "archived",
             "period",
+            "series_id",
+            "seasonally_adjusted",
+            "unit",
+            "access",
         }
         return {k: v for k, v in row.items() if k in fields}
     if not tables:

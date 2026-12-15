@@ -84,7 +84,7 @@ async def artificial_analysis(run, url):
     # permalink is an identifier, never a destination for the API key.
     records = await _records(
         run, endpoint, "data", headers={"x-api-key": os.environ["ARTIFICIAL_ANALYSIS_API_KEY"].strip()},
-        max_bytes=6 * 1024 * 1024,
+        max_bytes=6 * 1024 * 1024, retries=0,
     )
     for record in records:
         slug, name, model_id = record.get("slug"), record.get("name"), record.get("id")

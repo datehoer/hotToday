@@ -1,6 +1,6 @@
-# 第二批和按题补充的 19 个内容来源
+# 第二批和按题补充的 20 个内容来源
 
-`collector.expansion` 提供 19 个来源。2026 年 12 月 14 日在开发机使用统一 HTTPS 读取器抽查，每个已启用来源最多取前两条，另测单条港交所 PDF。以下记录合并了对同一入口的重试。它说明哪些模板有真实样本，不能据此推算线上可用率。
+`collector.expansion` 提供 20 个来源。2026 年 12 月 14 日在开发机使用统一 HTTPS 读取器抽查，另测单条港交所 PDF。以下记录合并了对同一入口的重试。它说明哪些模板有真实样本，不能据此推算线上可用率。
 
 | 来源键与入口 | 实测 | 采集范围和限制 |
 | --- | --- | --- |
@@ -22,7 +22,8 @@
 | [uk_nao](https://www.nao.org.uk/reports/) | 2 篇报告网页正文 | 采集报告网页的背景、范围、结论和 PDF 链接。未读取 PDF 内页，网页未公布的表号或金额不能引用。 |
 | [esa](https://www.esa.int/Newsroom/Press_Releases) | 网络错误 | 只收新闻室正式新闻稿，多段文字块按页面顺序合并。另查新闻室和 RSS 也未取得可读页。 |
 | [science_news](https://www.science.org/rss/news_current.xml) | 2 条线索 | 官方 RSS 提供标题、署名、日期和 DOI。新闻页与详情返回 403，未复用描述或付费文本。 |
-| [nature_news](https://www.nature.com/nature.rss) | 2 条线索 | 订阅源范围较广，先筛选编辑类文章编号，仅在详情明确写明新闻栏目、全文公开时才采正文。详情跳转身份认证站点，读取器拒绝跟随。线索仍可能包括评论。 |
+| [nature_news](https://www.nature.com/nature.rss) | 2 条受限线索 | 匿名访客会话只允许返回同一篇文章。正文必须明确公开，且栏目为新闻。 |
+| [nature_research](https://www.nature.com/nature.rss) | 1 篇公开论文、3 条受限线索 | 独立保存公开研究论文，排除勘误和撤稿，详见[访问权限核验](public-sources-check.md)。 |
 
 ## 数据边界
 

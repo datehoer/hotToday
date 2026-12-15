@@ -31,6 +31,7 @@ import {
 import type { Translate } from "@/lib/i18n"
 import { changeCollection } from "./actions"
 import { NetworkPanel } from "./network"
+import { label, rate, Requests, RunQuality } from "./run-quality"
 
 type Params = {
   source?: string
@@ -186,10 +187,13 @@ async function Overview({ query }: { query: Params }) {
               t("Source", "来源"),
               t("Status", "状态"),
               t("Last success", "上次成功"),
+              t("24h success", "24 小时成功率"),
+              t("7d success", "7 天成功率"),
               t("Board items", "热榜条目"),
               t("Articles", "正文"),
+              t("Summaries only", "仅摘要"),
               t("Datasets", "数据集"),
-              t("Leads", "线索"),
+              t("Links only", "仅线索"),
               t("Errors", "异常"),
               t("Interval (min)", "间隔（分）"),
             ].map((label, i) => (
@@ -214,14 +218,28 @@ async function Overview({ query }: { query: Params }) {
               </TableCell>
               <TableCell>
                 <State status={s.status} t={t} />
+                {s.stats.quality && (
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {label(t, s.stats.quality.content)}
+                    {s.last_error && " · " + label(t, s.last_error)}
+                  </p>
+                )}
               </TableCell>
               <TableCell>{when(t, s.last_success_at)}</TableCell>
               {[
+                rate(s, "24h"),
+                rate(s, "7d"),
                 s.stats.board_items,
                 s.stats.article,
+                s.stats.quality?.summaries,
                 s.stats.dataset,
-                s.stats.lead,
-                s.error_count,
+                s.stats.lead == null
+                  ? null
+                  : Math.max(
+                      0,
+                      s.stats.lead - (s.stats.quality?.summaries ?? 0)
+                    ),
+                s.stats.quality?.issues ?? s.error_count,
                 s.interval_seconds / 60,
               ].map((v, i) => (
                 <TableCell className="text-right tabular-nums" key={i}>
@@ -326,6 +344,7 @@ async function Detail({ source, query }: { source: string; query: Params }) {
       {s.disabled_reason && !s.enabled && (
         <p className="text-sm text-muted-foreground">{s.disabled_reason}</p>
       )}
+      <RunQuality s={s} t={t} />
       {s.data_status === "stale" && (
         <p role="status" className="text-sm text-amber-700 dark:text-amber-400">
           {t(
@@ -416,7 +435,8 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                     t("Articles", "正文"),
                     t("Article rate", "正文占比"),
                     t("Datasets", "数据集"),
-                    t("Leads", "线索"),
+                    t("Summaries only", "仅摘要"),
+                    t("Links only", "仅线索"),
                     t("Errors", "异常"),
                   ].map((label) => (
                     <TableHead key={label}>{label}</TableHead>
@@ -437,7 +457,8 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                         ? Math.round((100 * d.articles) / d.attempted) + "%"
                         : "—",
                       d.datasets,
-                      d.leads,
+                      d.summaries ?? "—",
+                      Math.max(0, d.leads - (d.summaries ?? 0)),
                       d.errors,
                     ].map((v, i) => (
                       <TableCell className="tabular-nums" key={i}>
@@ -469,7 +490,13 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                 </span>
                 <State t={t} status={r.state} />
                 <span>
-                  {t("Errors", "异常")} {r.stats.errors?.length ?? 0}
+                  {t("Errors", "异常")}{" "}
+                  {r.stats.quality?.issues ?? r.stats.errors?.length ?? 0}
+                  {!!r.stats.quality?.restricted &&
+                    " · " +
+                      t("Restricted", "访问受限") +
+                      " " +
+                      r.stats.quality.restricted}
                 </span>
               </div>
               {r.stats.network && r.stats.network.requests > 0 && (
@@ -484,6 +511,7 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                       r.stats.network.status}
                 </div>
               )}
+              <Requests network={r.stats.network} t={t} />
               {r.stats.errors?.map((e, i) => (
                 <form
                   action={changeCollection}
@@ -491,12 +519,20 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                   className="mt-2 flex flex-wrap items-center gap-2 rounded-md bg-muted p-2 text-xs"
                 >
                   <span className="min-w-0 flex-1 basis-48 wrap-anywhere">
-                    {[e.stage, e.reason, e.status, e.url]
+                    {[label(t, e.stage), label(t, e.reason), e.status, e.url]
                       .filter(Boolean)
                       .join(" · ")}
                   </span>
                   {s.enabled &&
                     e.url &&
+                    ![
+                      "restricted",
+                      "challenge",
+                      "access_denied",
+                      "login_required",
+                      "http_403",
+                      "http_429",
+                    ].includes(e.reason) &&
                     ["detail", "parse", "detail_parse"].includes(e.stage) && (
                       <>
                         <input type="hidden" name="source" value={source} />
@@ -549,7 +585,12 @@ async function Detail({ source, query }: { source: string; query: Params }) {
             {items.map((a) => (
               <li key={a.version_id} className="flex items-start gap-3 py-2">
                 <span className="text-xs leading-5 text-muted-foreground">
-                  {a.article_kind}
+                  {label(
+                    t,
+                    a.article_kind === "lead" && a.summary
+                      ? "summary"
+                      : a.article_kind
+                  )}
                 </span>
                 <Link
                   className="flex-1 wrap-anywhere hover:underline"
@@ -569,6 +610,14 @@ async function Detail({ source, query }: { source: string; query: Params }) {
           {selected && (
             <div id="versions" className="scroll-mt-4 space-y-3">
               <h2 className="font-semibold">{selected.hot_label}</h2>
+              {selected.summary && (
+                <div className="space-y-1 rounded-md bg-muted p-3">
+                  <h3 className="font-medium">
+                    {t("Feed summary", "订阅摘要")}
+                  </h3>
+                  <p className="leading-6 wrap-anywhere">{selected.summary}</p>
+                </div>
+              )}
               <p>{t("Latest 10 versions", "最近 10 个版本")}</p>
               {versions?.items.map((v, i) => (
                 <details key={v.version_id} open={!i}>
@@ -592,6 +641,8 @@ async function Detail({ source, query }: { source: string; query: Params }) {
                       </h3>
                       <p className="max-h-96 overflow-auto leading-6 wrap-anywhere whitespace-pre-wrap">
                         {v.content ||
+                          (v.summary &&
+                            t("Feed summary · ", "订阅摘要 · ") + v.summary) ||
                           t("No verified text.", "未取得可核实的正文。")}
                       </p>
                     </div>

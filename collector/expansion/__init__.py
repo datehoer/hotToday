@@ -28,7 +28,7 @@ class _Run:
 
     async def fetch(self, url, *, stage, allowed, **options):
         try:
-            return await self.reader.fetch(url, allowed=allowed, **options)
+            return await self.reader.fetch(url, allowed=allowed, stage=stage, **options)
         except transport.FetchError as exc:
             self.error(stage, exc.reason, exc.url or url, exc.status)
             return None
@@ -58,6 +58,8 @@ async def _discover(run):
         response = await run.fetch(endpoint, stage="index", allowed=allowed.__contains__,
                                    max_bytes=4 * 1024 * 1024)
         if response is None:
+            if run.reader.stopped:
+                break
             continue
         if run.source == "mas" and articles.mas_maintenance(response.text):
             run.error("index", "maintenance", endpoint, response.status)
@@ -78,6 +80,8 @@ async def _discover(run):
                 run.error("index", reason, endpoint)
         except (ValueError, TypeError, etree.XMLSyntaxError, RecursionError):
             run.error("index", "invalid_index", endpoint)
+    if run.source == "meti":
+        return dict(sorted(items.items(), key=lambda item: item[1].get("article_date", ""), reverse=True))
     if run.source == "rbi":
         # A single annual issue has 25+ chapters. Give three of every four slots to current notices.
         annual = [u for u in items if "AnnualReportPublications" in u]
@@ -96,7 +100,7 @@ async def _articles(run, url):
         items = {url: {"hot_url": url}}
     else:
         items = await _discover(run)
-    blocked = False
+    blocked = run.reader.stopped
     for target, row in items.items():
         if url and target != url:
             continue
@@ -105,6 +109,8 @@ async def _articles(run, url):
         )}
         if SITES[source].kind=="feed":
             row["feed_channel"]=source
+        if source == "meti" and target.startswith("https://www.meti.go.jp/press/"):
+            row["language"] = "ja"
         if row.get("restricted_feed_item"):
             run.error("detail", "restricted", target)
         elif run.details and source != "cna" and not blocked and not row.get("content"):
@@ -114,7 +120,10 @@ async def _articles(run, url):
                 details, reason = articles.extract(source, response.url, response.text)
                 if reason:
                     run.error("detail", reason, target, response.status)
-                    if reason == "maintenance":
+                    row["lead_reason"] = reason
+                    if reason == "restricted":
+                        row["access"] = "restricted"
+                    if reason in ("maintenance", "unavailable"):
                         blocked = True
                 if "article_published_at" in details:
                     row.pop("article_date", None)
@@ -127,11 +136,13 @@ async def _articles(run, url):
                 # A publisher-wide refusal or login redirect should not trigger
                 # another 24 requests. Other independent detail errors remain visible.
                 last = run.errors[-1]
+                row["lead_reason"] = last["reason"]
                 blocked = (run.reader.stopped or
-                           last["status"] in (401, 403, 429) or
+                           last["status"] in (401, 403, 405, 429) or
                            last["reason"] in ("non_public_address", "route_rejected", "identity_redirect"))
         elif blocked:
             run.stats["skipped_after_refusal"] += 1
+            row["lead_reason"] = "skipped_after_refusal"
         run.add(row)
         if run.stats["attempted"] >= run.limit:
             break

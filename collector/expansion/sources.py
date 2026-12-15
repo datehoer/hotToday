@@ -70,8 +70,10 @@ SITES = {
     ),
     "meti": Site(
         "Ministry of Economy, Trade and Industry", "business", "JP", "www.meti.go.jp",
-        r"/english/press/20\d{2}/\d{4}_\d{3}[a-z]?\.html",
-        ("/english/press/",), "#mainContents, .main_contents, #main, main",
+        r"/(?:english/press/20\d{2}/\d{4}[_-]\d{3}[a-z]?|"
+        r"(?:english/)?press/(?P<year>20\d{2})/(?P<month>0[1-9]|1[0-2])/"
+        r"(?:(?P=year)(?P=month)\d{2}(?:\d{3})?|(?P=month)\d{5}))\.html",
+        ("/press/index.html", "/english/press/"), "#main .main, #mainContents, .main_contents, #main, main",
     ),
     "rbi": Site(
         "Reserve Bank of India", "business", "IN", "www.rbi.org.in",
@@ -91,7 +93,7 @@ SITES = {
         "Monetary Authority of Singapore", "business", "SG", "www.mas.gov.sg",
         r"/news/(?:media-releases|speeches|parliamentary-replies|monographs-or-information-paper|"
         r"responses-to-media-queries|letters-to-editor|consultation-papers)/20\d{2}/[a-z0-9-]+/?",
-        ("/news",), ".mas-rich-text, .rich-text, .mas-content, .article-content, main article",
+        ("/",), "main ._mas-typeset.mas-rte-content, .mas-rich-text, .rich-text, .mas-content, .article-content, main article",
     ),
     "bcb": Site(
         "Banco Central do Brasil", "business", "BR", "www.bcb.gov.br",
@@ -126,6 +128,11 @@ SITES = {
         "Nature News", "tech", "GB", "www.nature.com",
         r"/articles/d41586-\d{3}-\d{5}-[0-9a-z]/?", ("/nature.rss",),
         '[data-test="article-body"], .c-article-body, .article-item__body', "feed",
+    ),
+    "nature_research": Site(
+        "Nature · Open research", "tech", "GB", "www.nature.com",
+        r"/articles/s41586-\d{3}-\d{5}-[0-9a-z]/?", ("/nature.rss",),
+        ".c-article-body", "feed", hours=24,
     ),
 }
 

@@ -17,7 +17,11 @@ def capabilities(source):
     if not spec:
         raise jobs.Missing("Source not found")
     route = "direct"
-    default_client = "curl_cffi + aiohttp" if source == "bls" else "aiohttp"
+    if source == "bls_data" and network.subpool():
+        route = "subpool"
+    default_client = "curl_cffi" if source in transport.CURL_NEWS_HOSTS else "aiohttp"
+    if source == "bls":
+        default_client = "curl_cffi + aiohttp"
     scope = "index"
     if spec["public_board"] and spec["enabled"]:
         import plugins
@@ -51,12 +55,28 @@ def read(cur, source):
     row = cur.fetchone()
     if not row:
         raise jobs.Missing("Source not found")
+    # Use observed production requests, excluding comparisons, manual article lookups
+    # and older runs without per-request evidence. A redirect is not a completed request here.
+    cur.execute(
+        """SELECT a->>'route' AS route, count(*) AS requests,
+                  count(*) FILTER (WHERE a->>'status' IN ('200','304') AND a->>'reason' IS NULL) AS ok,
+                  count(*) FILTER (WHERE a->>'reason' IN ('timeout','subpool_connect','network',
+                      'dns_temporary','dns','subpool_auth')) AS connection_errors,
+                  round(avg((a->>'ms')::numeric))::int AS avg_ms
+           FROM content.collection_run r
+           CROSS JOIN LATERAL jsonb_array_elements(r.stats #> '{network,attempts}') AS a
+           WHERE r.source=%s AND r.url='' AND r.state IN ('ok','failed')
+             AND r.finished_at >= now()-interval '168 hours' AND a->>'route' IN ('direct','subpool')
+             AND a->>'reason' IS DISTINCT FROM 'redirect' GROUP BY 1 ORDER BY 1""",
+        (source,),
+    )
     return {
         "source": source,
         "policy": asdict(network.Policy(**row["network_override"])),
         **options,
         "test": row["test"],
         "test_timeout": TEST_TIMEOUT,
+        "routes_7d": cur.fetchall(),
     }
 
 
@@ -167,7 +187,9 @@ def compare(source):
                     activity.reason = "redirect"
                 if not activity.reason and not count and scope != "homepage":
                     activity.reason = "no_items"
-                if activity.status in (401, 403, 429, 451) or activity.reason == "challenge":
+                if activity.status in (401, 403, 429, 451) or activity.reason in (
+                    "challenge", "access_denied", "login_required", "maintenance"
+                ):
                     stop = True
                 outcome = (
                     "failed" if activity.reason else "reachable" if scope == "homepage" else "parsed"

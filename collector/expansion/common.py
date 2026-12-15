@@ -156,7 +156,7 @@ def evidence(body, base):
         line = text(node)
         if not line or line.lower().startswith((
             "download the tom's hardware app", "share this", "subscribe to ", "sign up for ", "follow us on ", "read more:",
-            "related stories", "advertisement", "get the latest", "join the experts",
+            "related stories", "get the latest", "join the experts",
         )):
             continue
         if line not in paragraphs[-1:]:

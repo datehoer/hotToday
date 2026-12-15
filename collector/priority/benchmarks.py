@@ -161,7 +161,7 @@ def _ml_tables(body, version):
 
 
 async def _workbook(run, url, version):
-    data = await run.fetch(url, "dataset", types=XLSX_TYPES, max_bytes=4 * 1024**2, timeout=30,
+    data = await run.fetch(url, "dataset", types=XLSX_TYPES, max_bytes=4 * 1024**2, timeout=30, retries=0,
                            allowed=lambda u: run.allowed(u) and f"inference_results_v{version}/" in u)
     if data:
         return data.body

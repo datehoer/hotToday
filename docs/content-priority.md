@@ -1,4 +1,6 @@
-# 第一批 9 个新增来源
+# 优先采集的 10 个来源
+
+新增 `bls_data` 单独采集 CPI-U、失业率和非农就业总量。新闻稿仍使用 `bls`，详见[公开数据接口、单位与访问限制](public-sources-check.md)。
 
 调用 `await collector.priority.collect("deepseek_updates", limit=3)` 返回记录和统计。传入 `url` 只处理一条，传 `include_details=False` 只做发现。常规调用使用固定的官方索引，公开链接会先经过来源路径校验，所有下载均使用 `collector.transport`。仅在来源明确提供表格或附件时才保留相应字段。发现记录的 `article_kind` 为 `lead`，正文为空，订阅简介单存到 `summary`。只有日历日期的材料使用 `article_date`。
 
@@ -19,6 +21,10 @@
 | `ars_ai` | [AI 订阅](https://arstechnica.com/ai/feed/)可读。栏目和抽样文章返回 405，订阅正文片段明确指向阅读全文，只保留标题、署名、摘要和时间。公开正文、原文引用、转载标注和付费墙使用离线样本验证。 |
 
 ## 配置与复测
+
+Ars 的批量任务只取公开订阅，去除广告和阅读全文链接后，将较完整的公开节选保留在 `summary`。供稿系统仍只会把经核实的全文当作文章。单篇解析与批量采集分开。
+
+BLS 新闻稿使用 `bls`，月度序列使用 `bls_data`。两份新闻稿 PDF 只通过单篇解析入口按需读取，不会在 RSS 或 HTML 被拒后自动下载。使用 `POST /internal/v1/articles/resolve` 并传入 `{"source":"bls","url":"https://www.bls.gov/news.release/pdf/empsit.pdf"}`，CPI 对应 `https://www.bls.gov/news.release/pdf/cpi.pdf`。只接受这两个精确的 PDF 地址，大小上限 3 MiB，子进程最多处理 64 页并校验报告标题与统计月份。缺少页面文本、发生截断或报告不匹配时记录失败。该入口已用离线 PDF 测试，尚未在线取到新闻稿 PDF。
 
 SEC 仅跟踪 NVIDIA、Apple 和 Microsoft 的 10-Q、10-K、8-K 及更正文件。需要在采集服务环境中将 `HOTDAY_SEC_USER_AGENT` 配置为实际组织或应用名称、空格、真实联系邮箱，重启加载来源配置的服务后生效。采集器串行访问，每次请求后等待至少 0.2 秒，遇到 403 或 429 停止继续请求。不会将联系信息写入结果或传给第三方。
 

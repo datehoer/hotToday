@@ -1,8 +1,8 @@
-"""Public entry point for the first nine additional editorial sources."""
+"""Public entry point for priority editorial sources and data series."""
 
 import re
 
-from . import articles, benchmarks, economics
+from . import articles, benchmarks, bls_data, economics
 from .common import Run
 
 
@@ -20,6 +20,7 @@ SOURCES = {
     "tsmc_ir": _site("TSMC Investor Relations", "business", "TW", "dataset", 24),
     "sec_edgar": _site("SEC EDGAR", "business", "US", "dataset"),
     "bls": _site("U.S. Bureau of Labor Statistics", "business", "US", "feed"),
+    "bls_data": _site("BLS Public Data API", "business", "US", "dataset", 24),
     "ars_ai": _site("Ars Technica AI", "ai", "US", "feed", 2),
 }
 for key in ("deepseek_updates","anthropic_engineering","qwen"):
@@ -48,11 +49,16 @@ _ROUTES = {
 
 
 def accepts(source: str, url: str) -> bool:
+    if source == "bls_data":
+        return isinstance(url, str) and url in bls_data.URLS
+    if source == "bls" and isinstance(url, str) and url in economics.BLS_PDFS:
+        return True
     return (isinstance(url, str) and source in _ROUTES
             and re.fullmatch("https://" + _ROUTES[source], url, re.ASCII) is not None)
 
 
 _HANDLERS = {
+    "bls_data": bls_data.collect,
     "anthropic_engineering": articles.news, "qwen": articles.news, "ars_ai": articles.news,
     "deepseek_updates": articles.deepseek, "metr": benchmarks.metr, "mlperf": benchmarks.mlperf,
     "tsmc_ir": economics.tsmc, "bls": economics.bls, "sec_edgar": economics.sec,

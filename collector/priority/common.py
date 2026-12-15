@@ -1,4 +1,4 @@
-"""Shared I/O, provenance and HTML helpers for the first nine content sources."""
+"""Shared I/O, provenance and HTML helpers for priority sources."""
 
 from collections import Counter
 from datetime import datetime
@@ -7,7 +7,7 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from collector import transport
+from collector import news_reader, transport
 
 
 def clean(node):
@@ -85,6 +85,7 @@ def table_text(tables):
 class Run:
     def __init__(self, source, limit, details, allowed):
         self.source, self.limit, self.details = source, limit, details
+        self.reader = news_reader.NewsReader(source)
         self.allowed = allowed
         self.rows = []
         self.stats = Counter(attempted=0, article=0, dataset=0, lead=0, missing_text=0)
@@ -98,7 +99,7 @@ class Run:
 
     async def fetch(self, url, stage="detail", *, allowed=None, **kwargs):
         try:
-            return await transport.fetch(url, allowed=allowed or self.allowed, **kwargs)
+            return await self.reader.fetch(url, allowed=allowed or self.allowed, stage=stage, **kwargs)
         except transport.FetchError as error:
             self.error(stage, error.reason, error.url or url, error.status)
             return None

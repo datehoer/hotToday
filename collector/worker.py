@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from psycopg2 import DataError, IntegrityError
 from psycopg2.extras import Json
 
-from . import articles, boards, db, diagnostics, jobs, network, registry
+from . import articles, boards, db, diagnostics, jobs, network, quality, registry
 from .transport import FetchError
 
 log = logging.getLogger(__name__)
@@ -98,6 +98,7 @@ def finish(conn, run, raw, board, rows, stats):
             with conn.cursor() as legacy:
                 boards.save(legacy, key, raw)
         counts = Counter()
+        saved = []
         positions = Counter()
         errors = list(stats.get("errors", []))
         for i, row in enumerate(rows):
@@ -121,6 +122,7 @@ def finish(conn, run, raw, board, rows, stats):
                     (run["id"], version, i, Json(observed), positions[channel] + 1),
                 )
                 if cur.rowcount:
+                    saved.append(row)
                     positions[channel] += 1
                     counts[change] += 1
                     counts["bodies"] += int(row.get("article_kind") != "lead")
@@ -143,7 +145,10 @@ def finish(conn, run, raw, board, rows, stats):
             stats["details_ok"] = bool(counts["stored"] and (counts["bodies"] or not board))
             if not counts["stored"] and board and not errors:
                 errors.append({"stage": "detail", "reason": "empty"})
-        stats = {**stats, **counts, "errors": clean_errors(errors)}
+        stored_kinds = Counter(row.get("article_kind", "article") for row in saved)
+        stats = {**stats, **{k: stored_kinds[k] for k in ("article", "abstract", "dataset", "lead")},
+                 **counts, "errors": clean_errors(errors),
+                 "quality": quality.describe(run, saved, board, errors)}
         cur.execute(
             """UPDATE content.collection_run SET state=%s,finished_at=clock_timestamp(),
                     stats=%s,board=%s WHERE id=%s AND state='running'""",

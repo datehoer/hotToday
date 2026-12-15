@@ -3,6 +3,7 @@
 import asyncio
 import os
 from collections import Counter
+from itertools import zip_longest
 from urllib.parse import urlsplit
 
 from lxml import etree
@@ -22,8 +23,8 @@ class _Run:
         self.source = source
         self.limit = limit
         self.slots = asyncio.Semaphore(1 if source in ("dawn", "indianexpress") else 2)
-        self.pace = transport.RequestPacer(5) if source == "indianexpress" else None
         self.stop_details = False
+        self.slow_channels = set()
         self.reader = news_reader.NewsReader(source)
         # Leave headroom for partial successes before the worker cancels the whole source.
         budget = int(os.getenv("HOTDAY_SOURCE_TIMEOUT", "240"))
@@ -56,22 +57,24 @@ class _Run:
                 return value == url
         try:
             async with asyncio.timeout_at(self.deadline), self.slots:
-                if self.reader.stopped or (stage == "detail" and self.stop_details):
+                if self.reader.stopped or (stage == "detail" and (self.stop_details or channel in self.slow_channels)):
                     self.stats["skipped_after_refusal"] += 1
                     return None
                 if asyncio.get_running_loop().time() >= self.deadline:
                     raise TimeoutError
                 if self.source == "indianexpress":
-                    return await transport.fetch(url, allowed=allowed, before_request=self.pace,
-                                                 timeout=50 if stage == "index" else 30, retries=0)
-                return await self.reader.fetch(url, allowed=allowed, timeout=12, retries=1)
+                    return await self.reader.fetch(url, allowed=allowed, stage=stage,
+                                                   timeout=50 if stage == "index" else 30)
+                return await self.reader.fetch(url, allowed=allowed, stage=stage)
         except TimeoutError:
             self.error(stage, "source_timeout", url, channel=channel)
             return None
         except transport.FetchError as exc:
-            if self.source == "indianexpress" and stage == "detail" and (
-                    exc.status in (401, 403, 405, 429, 451) or exc.reason in ("timeout", "challenge")):
-                self.stop_details = True
+            if self.source == "indianexpress" and stage == "detail":
+                if exc.status in (401, 403, 405, 429, 451) or exc.reason == "challenge":
+                    self.stop_details = True
+                elif exc.reason in ("timeout", "network", "dns_temporary", "subpool_connect"):
+                    self.slow_channels.add(channel)
             self.error(stage, exc.reason, url, channel=channel, failure=exc)
             return None
 
@@ -136,6 +139,11 @@ class _Run:
                     count += 1
                     if count == self.limit:
                         break
+        if self.source == "indianexpress" and url is None:
+            # Keep technology in the sample even when business exhausts the time budget.
+            channels = [self.source + "_" + name for name in PUBLISHERS[self.source].indexes]
+            streams = [[r for r in queue if r.get("feed_channel") == key] for key in channels]
+            return [row for batch in zip_longest(*streams) for row in batch if row]
         return queue
 
     async def supplements(self, row):

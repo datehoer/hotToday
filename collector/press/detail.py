@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+from collector.article_cleanup import strip_ads
+
 from .discovery import instant
 from .sources import BOARD, PRESS, PUBLISHERS, SOURCES, target
 from .statistics import fed_fields, tables_from, text
@@ -30,7 +32,7 @@ _PAYWALL = (
 )
 _NOISE = (
     'script, style, template, noscript, [hidden], [aria-hidden="true"], '
-    'aside, nav, footer, figure, figcaption, .ad, .advertisement, .related, .caption, '
+    'aside, nav, footer, figure, figcaption, .related, .caption, '
     '.newsletter, .image-blot, .shortcode-media, .article__time, .releaseTime, '
     '.chartImage, .abs-chart-footnotes, .wp-block-embed, .wp-block-pullquote, '
     '.uni-ai-summary, .uni-article-newsletter'
@@ -173,7 +175,7 @@ def _paragraphs(soup, source, url):
                 continue
         if not value or value.casefold().startswith((
             "sign up for ", "sign up to ", "sign up here ", "subscribe to ", "follow us ", "read more:",
-            "also read:", "advertisement", "get our newsletter", "skip past newsletter promotion",
+            "also read:", "get our newsletter", "skip past newsletter promotion",
             "are you interested in this type of content?", "want to stay in the know?",
             "leia também:", "saiba mais:", "for media inquiries,", "implementation note issued",
             "source dataset:", "source datasets:", "figure ", "back to table of contents",
@@ -218,12 +220,21 @@ def extract(source: str, markup: str, url: str) -> dict:
     meta, denied = _schema(soup)
     fields = _metadata(soup, source, meta, url)
     if denied or soup.select_one(_PAYWALL):
-        return dict(fields, article_kind="lead", lead_reason="restricted")
-    if source == "indianexpress" and str(meta.get("isAccessibleForFree")).casefold() != "true":
-        return dict(fields, article_kind="lead", lead_reason="unconfirmed_access")
+        return dict(fields, article_kind="lead", lead_reason="restricted", access="restricted")
+    if source == "indianexpress":
+        if soup.select_one(".ie-premium-content-block, .container-wall-exclusive, [data-premium=true]"):
+            return dict(fields, article_kind="lead", lead_reason="restricted", access="restricted")
+        container = soup.select_one("#pcl-full-content, .story_details, .full-details")
+        if container and re.search(r"\b(?:subscribe|sign in|log in|register) (?:now )?to (?:read|continue|unlock)"
+                                   r"|\b(?:subscribers only|subscriber-only story)\b", text(container), re.I):
+            return dict(fields, article_kind="lead", lead_reason="restricted", access="restricted")
+        access = str(meta.get("isAccessibleForFree", "")).strip().lower()
+        if access not in ("true", "https://schema.org/true", "http://schema.org/true"):
+            return dict(fields, article_kind="lead", lead_reason="unconfirmed_access")
     if source == "unnews" and (soup.select_one(".live-blog, .liveblog, [data-live-blog]")
             or re.match(r"(?i)^live(?: updates?| coverage)?\s*[:|–-]", fields.get("article_title", ""))):
         return dict(fields, article_kind="lead", lead_reason="live_page")
+    strip_ads(soup)
     for node in soup.select(_NOISE):
         node.decompose()
     if source == "arxiv":
@@ -256,4 +267,6 @@ def extract(source: str, markup: str, url: str) -> dict:
         complete = True
     if not complete:
         return dict(fields, article_kind="lead", lead_reason="missing_text")
+    if source == "indianexpress":
+        fields["access"] = "free"
     return dict(fields, article_kind="article", content="\n\n".join(parts))

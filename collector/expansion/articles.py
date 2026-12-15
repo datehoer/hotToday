@@ -1,4 +1,4 @@
-"""Discovery never consumes RSS descriptions, excerpts or JSON-LD articleBody."""
+"""Keep public summaries separate from verified full text."""
 
 import json
 import re
@@ -7,6 +7,9 @@ from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from lxml import etree
+
+from collector.article_cleanup import feed_summary, mas_maintenance, strip_ads
+from collector.news_reader import NATURE_SOURCES
 
 from .common import attachments, byline, evidence, meta, published, schemas, text
 from .sources import SITES, accepts
@@ -23,6 +26,7 @@ def _syndicated_article(item, url):
     soup = BeautifulSoup(full_text, "lxml")
     if _restricted(soup, list(schemas(soup)), soup.body):
         return {}
+    strip_ads(soup)
     for node in soup.select('script, style, nav, aside, [hidden], [aria-hidden="true"]'):
         node.decompose()
     data = evidence(soup, url)
@@ -45,9 +49,16 @@ def feed_items(source, raw, *, details=False):
         title = " ".join((item.findtext("{*}title") or "").split())
         if not title:
             continue
+        if source in NATURE_SOURCES and "<" in title:
+            title = text(BeautifulSoup(title, "lxml"))
+        if source == "nature_research" and re.match(
+                r"(?i)^(?:(?:author|publisher) )?correction\b|^retraction\b|^addendum\b", title):
+            continue
         date = item.findtext("{*}pubDate") or item.findtext("{*}date") or ""
         # Science splits its RFC 3339 timestamp across lines.
         row = {"hot_url": href, "hot_label": title, **published("".join(date.splitlines()))}
+        if source in NATURE_SOURCES and (summary := feed_summary(item.findtext("{*}description"))):
+            row["summary"] = summary
         if source != "cna":
             creators = [e.text.strip() for e in item.findall("{*}creator") if e.text]
             row["article_credit"] = ", ".join(creators)[:500]
@@ -89,9 +100,20 @@ def esa_items(raw):
                 break
 
 
+def _meti_date(value):
+    for fmt in ("%b %d, %Y", "%Y年%m月%d日"):
+        try:
+            return datetime.strptime(value, fmt).date().isoformat()
+        except ValueError:
+            pass
+    return value
+
+
 def html_items(source, base, body):
     soup = BeautifulSoup(body, "lxml")
-    for link in soup.select("a[href]"):
+    # MAS /news renders search results in JS. The homepage has dated, server-rendered news cards.
+    selector = "main .mas-card-news__body a[href]" if source == "mas" else "a[href]"
+    for link in soup.select(selector):
         try:
             url = urljoin(base, link["href"])
         except ValueError:
@@ -102,10 +124,19 @@ def html_items(source, base, body):
         title = text(headline or link)
         if not title or title.casefold() in ("read more", "read press release", "learn more", "pdf"):
             continue
+        if source == "meti" and link.parent.name == "dd":
+            # Each dt is paired with one dd in a long archive. Do not read the first date in the dl.
+            stamp = text(link.parent.find_previous_sibling("dt"))
+            yield {"hot_url": url, "hot_label": title[:600], **published(_meti_date(stamp))}
+            continue
         card = link.find_parent(["li", "article", "tr"]) or link.parent.parent
         if source in ("nvidia_news", "uk_nao", "anthropic_research"):
             card = link.parent.parent
         date = meta(card, "time, .index-item-text-info-date, .glue-card__eyebrow, .date") if card else ""
+        if source == "meti" and link.parent.name == "div" and "txt_box" in link.parent.get("class", []):
+            date = _meti_date(text(link.parent.find("p")))
+        elif source == "mas" and (news := link.find_parent(class_="mas-card-news__body")):
+            date = text(news.select_one(".mas-ancillaries > div:last-child")) or date
         yield {"hot_url": url, "hot_label": title[:600], **published(date)}
 
 
@@ -139,6 +170,15 @@ def _metadata(source, soup, schema):
     stamp = meta(soup, 'meta[property="article:published_time"]') or schema.get("datePublished")
     if source == "bea":
         stamp = _bea_time(soup)
+    elif source == "meti":
+        stamp = _meti_date(meta(soup, "#main .float_box p.b-g")) or stamp
+    elif source == "mas":
+        headline = text(soup.select_one("main h1"))
+        if headline:
+            result["hot_label"] = headline[:600]
+        value = meta(soup, "main .mas-ancillaries > span:last-child")
+        if value.startswith("Published Date:"):
+            stamp = value.partition(":")[2].strip()
     elif source == "anthropic_research":
         # The date-only byline is more accurate than generated midnight metadata.
         stamp = meta(soup, "article time") or stamp
@@ -203,12 +243,6 @@ def _restricted(soup, entries, body):
     return False
 
 
-def mas_maintenance(html):
-    # The service-unavailable template also contains normal navigation and footer links.
-    return bool(re.search(r"<title\b[^>]*>\s*maintenance\s*</title\s*>", html, re.IGNORECASE)
-                or "Sorry, this service is currently unavailable." in html)
-
-
 def extract(source, url, html):
     """Return partial metadata and a failure reason if the page only provides a lead."""
     if source == "mas" and mas_maintenance(html):
@@ -225,23 +259,56 @@ def extract(source, url, html):
                  if (node := soup.select_one(selector)) is not None), None)
     if _restricted(soup, entries, body):
         return details, "restricted"
-    if source == "nature_news" and soup.select_one(
+    if source in NATURE_SOURCES and soup.select_one(
         'meta[name="access" i][content="no" i], [data-test="main-access-wall"], '
         '[data-test="access-wall"], [data-test="access-teaser"], .article__teaser, .app-access-wall'
     ):
         # A Nature preview can contain many substantial paragraphs and a references list.
         return details, "restricted"
-    if re.search(r"maintenance|access denied|just a moment|captcha|service unavailable",
+    if re.search(r"maintenance|access denied|just a moment|captcha|service unavailable|client challenge",
                  text(soup.title) + " " + text(soup.h1), re.IGNORECASE):
         return {}, "unavailable"
     if not body:
         return details, "missing_text"
-    if source == "nature_news":
+    if source == "meti" and (blocks := body.select(":scope > .border_box, :scope > .textArea")):
+        # Keep the release and its introductory box, excluding contacts and navigation.
+        release = soup.new_tag("div")
+        for block in blocks:
+            if not block.find(["p", "table", "li"]) and text(block):
+                block.name = "p"
+            release.append(block.extract())
+        body = release
+    if source == "mas":
+        for paragraph in body.select("p"):
+            if re.fullmatch(r"\*{3,}", text(paragraph)):
+                paragraph.decompose()
+    if source in NATURE_SOURCES:
+        if meta(soup, 'meta[name="access" i]').strip().casefold() != "yes":
+            return details, "unconfirmed_access"
         # d41586 also covers editorials and obituaries. Require a news byline for full texts.
         section = meta(soup, 'meta[name="dc.type"], meta[name="article_type"], '
                              '[data-test="article-category"], .c-article-identifiers__item')
-        if not re.search(r"\bnews\b", section, re.IGNORECASE):
+        if source == "nature_news" and not re.search(r"\bnews\b", section, re.IGNORECASE):
             return details, "unconfirmed_section"
+        if source == "nature_research":
+            if section.casefold() != "originalpaper":
+                return details, "unconfirmed_section"
+            # The container also includes references, author bios and recommendations.
+            main = soup.new_tag("div")
+            for block in body.select("section[data-title]"):
+                heading = block.select_one("h2[id]")
+                if heading and re.fullmatch(r"(?:Sec|Abs)\d+", heading["id"]):
+                    main.append(block.extract())
+            if not main.select_one("h2[id^=Sec]"):
+                return details, "missing_text"
+            body = main
+        details.update(access="free", release_type=section)
+        if doi := meta(soup, 'meta[name="citation_doi"]'):
+            details["doi"] = doi
+        if rights := meta(soup, 'meta[name="dc.rights"]'):
+            details["rights"] = rights
+        if "article_published_at" not in details:
+            details.update(published(meta(soup, 'meta[name="dc.date"]')))
     if source == "mistral":
         for block in body.select("mistral-section-blog-footer, mistral-block-form"):
             block.decompose()
@@ -268,9 +335,10 @@ def extract(source, url, html):
         # ESA splits prose into blocks interspersed with image galleries.
         blocks = soup.select(".article__block")
         body = BeautifulSoup("".join(str(b) for b in blocks), "lxml")
+    strip_ads(body)
     for node in body.select(
         'nav, aside, footer, form, script, style, template, noscript, [hidden], [aria-hidden="true"], '
-        '.advertisement, .newsletter, .related, .nao-related-topics, .nao-related-topics-title, '
+        '.newsletter, .related, .nao-related-topics, .nao-related-topics-title, '
         '.nao-related-works, .social-share, .related-articles, .article-recommendations, .article__related'
     ):
         node.decompose()
@@ -292,7 +360,7 @@ def extract(source, url, html):
         if lead and data["content"]:
             data["content"] = lead + "\n\n" + data["content"]
     # A teaser or a subscription prompt must not appear as article prose.
-    if source in ("science_news", "nature_news", "tomshardware") and (
+    if (source in NATURE_SOURCES or source in ("science_news", "tomshardware")) and (
             sum(len(p) >= 50 for p in data["content"].split("\n\n")) < 3 or
             re.search(r"subscribe to (?:read|continue)|access this article|purchase this article|"
                       r"sign in to (?:read|continue)|to continue reading", text(body), re.IGNORECASE)):

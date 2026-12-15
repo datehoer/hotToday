@@ -38,6 +38,11 @@ function resultLabel(row: NetworkResult, t: Translate) {
     network: t("Connection failed", "连接失败"),
     timeout: t("Timed out", "超时"),
     dns: t("DNS lookup failed", "域名解析失败"),
+    dns_temporary: t("Temporary DNS failure", "域名解析暂时失败"),
+    maintenance: t("Maintenance", "维护中"),
+    login_required: t("Sign-in required", "需要登录"),
+    access_denied: t("Access denied", "访问受限"),
+    tls_verification: t("Certificate check failed", "证书校验失败"),
     redirect: t("Redirect", "发生跳转"),
     challenge: t("Verification required", "需要验证"),
     parse: t("Parsing failed", "解析失败"),
@@ -45,9 +50,9 @@ function resultLabel(row: NetworkResult, t: Translate) {
     too_large: t("Response too large", "响应过大"),
     route_rejected: t("Outside allowed URLs", "地址未获准"),
   }
-  if (row.status && row.status >= 400) return t("HTTP error", "请求失败")
   return (
     reasons[row.reason ?? ""] ??
+    (row.status && row.status >= 400 ? t("HTTP error", "请求失败") : null) ??
     (row.outcome === "skipped" ? t("Skipped", "已跳过") : t("Failed", "失败"))
   )
 }
@@ -221,6 +226,36 @@ export function NetworkPanel({
             )}
           </div>
         </form>
+        {!!data.routes_7d?.length && (
+          <div className="space-y-2 border-t pt-4 text-sm">
+            <h3 className="font-medium">
+              {t("Batch requests by route · 7 days", "近 7 天各出口批量请求")}
+            </h3>
+            {data.routes_7d.map((r) => (
+              <div
+                key={r.route}
+                className="flex flex-wrap gap-x-4 gap-y-1 tabular-nums"
+              >
+                <span>{route(r.route)}</span>
+                <span>
+                  {t("Successful responses", "成功响应")} {r.ok}/{r.requests}
+                </span>
+                <span>
+                  {t("Connection errors", "连接异常")} {r.connection_errors}
+                </span>
+                <span>
+                  {t("Average", "平均")} {r.avg_ms} ms
+                </span>
+              </div>
+            ))}
+            <p className={help}>
+              {t(
+                "Includes retries and revalidated responses. Excludes test traffic and redirects.",
+                "包含重试与缓存复核，排除网络测试和跳转。"
+              )}
+            </p>
+          </div>
+        )}
         {data.scope !== "unavailable" && (
           <div className="grid min-w-0 gap-3 border-t pt-4">
             <form

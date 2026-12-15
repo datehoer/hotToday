@@ -8,6 +8,8 @@ import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from collector.article_cleanup import strip_ads
+
 from .articles import feed_items
 from .common import clean, html, links, paragraphs, published, table_text, tables_of
 
@@ -16,6 +18,10 @@ IR = "https://investor.tsmc.com/english/monthly-revenue"
 REVENUE_TITLE = re.compile(r"TSMC ([A-Za-z]+) (20\d\d) Revenue Report", re.IGNORECASE)
 MONTHS = {m[:3].lower(): i for i, m in enumerate(calendar.month_name) if i}
 BLS_FEEDS = {key: f"https://www.bls.gov/feed/{key}.rss" for key in ("cpi", "empsit")}
+BLS_PDFS = {
+    "https://www.bls.gov/news.release/pdf/cpi.pdf": "Consumer Price Index",
+    "https://www.bls.gov/news.release/pdf/empsit.pdf": "The Employment Situation",
+}
 CIKS = ("1045810", "320193", "789019")  # NVIDIA, Apple, Microsoft
 SEC_ROUTE = (r"www\.sec\.gov/Archives/edgar/data/(?:" + "|".join(CIKS)
              + r")/\d{18}/[A-Za-z0-9_-]+\.html?")
@@ -166,6 +172,7 @@ def _bls_report(run, response, item):
         run.error("parse", "missing_text", response.url)
         run.add(response.url, kind="lead", **item)
         return
+    strip_ads(body)
     for tag in body.select('script,style,nav,aside,footer,[hidden]'):
         tag.decompose()
     tables = tables_of(body)
@@ -190,22 +197,59 @@ def _bls_report(run, response, item):
     run.add(response.url, content=content, kind="dataset" if tables else "article", tables=tables, **item)
 
 
+async def _bls_pdf(run, url):
+    """Explicit report lookup only. Never substitute today's PDF for an archived release."""
+    from collector.expansion import pdf_sample
+
+    run.stats["attempted"] += 1
+    page = await run.fetch(url, "attachment", allowed=lambda t: t == url,
+                           types={"application/pdf"}, max_bytes=pdf_sample.MAX_BYTES)
+    if not page:
+        return
+    try:
+        result = await pdf_sample.sample(page.body, full=True)
+    except (OSError, ValueError) as exc:
+        reason = str(exc) if str(exc) in ("invalid_pdf", "pdf_incomplete", "pdf_no_text",
+                                         "pdf_timeout", "pdf_unreadable") else "pdf_worker_failed"
+        run.error("attachment", reason, url, page.status)
+        return
+    first = " ".join(result["pages"][0]["text"].split())
+    title = BLS_PDFS[url]
+    match = re.search(r"\b" + re.escape(title) + r"\s*[-–—:]\s*([A-Za-z]+)\s+(20\d\d)\b", first, re.I)
+    if not match or not (month := MONTHS.get(match[1][:3].lower())) or len(first) < 200:
+        run.error("attachment", "unexpected_report", url, page.status)
+        return
+    period = f"{match[2]}-{month:02d}"
+    run.add(url, f"{title} — {period}", "\n\n".join(p["text"] for p in result["pages"]),
+            period=period, event_key=period, credit="U.S. Bureau of Labor Statistics",
+            article_format="pdf", attachments=[{"url": url, "type": "pdf", "page_count": result["page_count"]}],
+            **_release_time(first))
+
+
 async def bls(run, url):
+    if url in BLS_PDFS:
+        if run.details:
+            await _bls_pdf(run, url)
+        else:
+            run.add(url, BLS_PDFS[url], kind="lead", lead_reason="index_only")
+        return
     items = {}
     if url:
         items[url] = {"title": ""}
     else:
         for key, index in BLS_FEEDS.items():
+            if run.reader.stopped:
+                break
             page = await run.fetch(index, "index", allowed=lambda u, index=index: u == index)
             if not page:
                 continue
-            found = feed_items(page.text, run.allowed)
+            found = feed_items(page.text, lambda target: run.allowed(target) and target not in BLS_PDFS)
             if not found:
                 run.error("index", "empty_index", index)
             for target, item in found.items():
                 items.setdefault(target, {**item, "feed_channel": "bls_" + key})
     by_date = sorted(items.items(), key=lambda x: x[1].get("feed_published_at", ""), reverse=True)
-    refused = False
+    refused = run.reader.stopped
     for target, item in by_date[:run.limit]:
         run.stats["attempted"] += 1
         item["credit"] = "U.S. Bureau of Labor Statistics"
@@ -214,13 +258,13 @@ async def bls(run, url):
                 run.stats["skipped_after_refusal"] += 1
             run.add(target, kind="lead", **item)
             continue
-        page = await run.fetch(target)
+        page = await run.fetch(target, allowed=lambda t: run.allowed(t) and t not in BLS_PDFS)
         if page:
             _bls_report(run, page, item)
         else:
-            refused = bool(run.errors and run.errors[-1]["status"] in (401, 403, 429))
+            refused = run.reader.stopped or run.errors[-1]["status"] in (401, 403, 405, 429)
             if item["title"]:
-                run.add(target, kind="lead", **item)
+                run.add(target, kind="lead", lead_reason=run.errors[-1]["reason"], **item)
 
 
 def sec_agent():
@@ -290,7 +334,7 @@ async def sec(run, url):
     for cik in issuers:
         index = f"https://data.sec.gov/submissions/CIK{cik.zfill(10)}.json"
         page = await run.fetch(index, "index", allowed=lambda u, index=index: u == index, headers=headers,
-                               max_bytes=4 * 1024**2)
+                               max_bytes=4 * 1024**2, retries=0)
         if not page:
             if run.errors[-1]["status"] in (403, 429):
                 blocked = True
@@ -308,7 +352,7 @@ async def sec(run, url):
         content = ""
         if run.details and not blocked:
             page = await run.fetch(target, headers=headers, allowed=lambda u, target=target: u == target,
-                                   max_bytes=8 * 1024**2, timeout=20)
+                                   max_bytes=8 * 1024**2, timeout=20, retries=0)
             if page:
                 content = _filing_details(page, item)
             else:

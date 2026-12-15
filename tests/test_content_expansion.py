@@ -1,4 +1,4 @@
-"""Offline coverage of all 19 expansion sources. No live API keys or publisher calls."""
+"""Offline coverage of expansion sources. No live API keys or publisher calls."""
 
 import json
 import os
@@ -28,6 +28,7 @@ FEED = {
     "tomshardware": "/tech-industry/semiconductors/new-test",
     "science_news": "/content/article/new-study",
     "nature_news": "/articles/d41586-026-04090-z",
+    "nature_research": "/articles/s41586-026-11131-0",
     "cna": "/business/banking-rules-123456",
 }
 HK_PATH = "/listedco/listconews/sehk/2026/1215/2026121500021.pdf"
@@ -110,6 +111,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 )
                 url = address(key, path)
                 fixtures = {u: index * 2 for u in endpoints(key)}
+                if key == "mas":
+                    fixtures[endpoints(key)[0]] = f'<main><div class="mas-card-news__body">{index*2}</div></main>'
                 if key == "mistral":
                     fixtures[endpoints(key)[0]] = ("<rss><channel><item><title>Public report</title>"
                         f"<link>{url}</link><pubDate>2026-12-08</pubDate></item></channel></rss>")
@@ -131,6 +134,63 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["tables"][0]["rows"][-1], ["2026", "42"])
                 self.assertEqual([a["type"] for a in row["attachments"]], ["doi"])
                 self.assertEqual(len(self.requests), len(endpoints(key)) + 1)
+
+    async def test_meti_dated_indexes_merge_before_limit_and_skip_contacts(self):
+        jpn, eng = endpoints("meti")
+        self.assertTrue(jpn.endswith("/press/index.html"))
+        recent = address("meti", "/english/press/2026/12/20261211002.html")
+        newest = address("meti", "/press/2026/12/20261215005.html")
+        self.assertTrue(expansion.accepts("meti", address("meti", "/english/press/2026/1101-001.html")))
+        for path in ("/press/2026/12/20261115005.html", "/press/2026/13/20261315005.html",
+                     "/press/2026/12/20251215005.html", "/press/2026/12/index.html"):
+            self.assertFalse(expansion.accepts("meti", address("meti", path)))
+        article = ('<div id="main"><div class="main"><div class="border_box">Intro</div>'
+                   f'<div class="textArea">{PARAGRAPHS}</div><p>Contact information</p></div></div>')
+        fixtures = {
+            eng: ('<dl><dt>Nov 21, 2026</dt><dd><a href="/english/press/2026/1121_001.html">Old</a></dd>'
+                  f'<dt>Dec 11, 2026</dt><dd><a href="{recent}">Recent</a></dd></dl>'),
+            jpn: f'<div class="txt_box"><p>2026年12月15日</p><a href="{newest}">New</a></div>',
+            recent: article, newest: article,
+        }
+        rows, stats = await self.run_source("meti", fixtures, limit=2)
+        self.assertEqual(stats["article"], 2)
+        self.assertEqual([(r["hot_url"], r["article_date"]) for r in rows],
+                         [(newest, "2026-12-15"), (recent, "2026-12-11")])
+        self.assertEqual(rows[0]["language"], "ja")
+        self.assertTrue(rows[0]["content"].startswith("Intro"))
+        self.assertIn("Evidence 3", rows[0]["content"])
+        self.assertNotIn("Contact information", rows[0]["content"])
+        self.assertIsInstance(self.requests[0][1]["before_request"], transport.RequestPacer)
+        self.assertTrue(all(opts["before_request"] is self.requests[0][1]["before_request"]
+                            for _, opts in self.requests))
+
+    async def test_meti_stops_on_empty_202_or_rate_limit_and_keeps_existing_leads(self):
+        jpn, eng = endpoints("meti")
+        rows, stats = await self.run_source("meti", {jpn: transport.FetchError("http_202", jpn, 202)})
+        self.assertEqual((rows, stats["http_202"], len(self.requests)), ([], 1, 1))
+        rows, stats = await self.run_source("meti", {
+            jpn: '<a href="/press/2026/12/20261211002.html">Report</a>',
+            eng: transport.FetchError("http_429", eng, 429),
+        })
+        self.assertEqual((stats["lead"], stats["http_429"], len(self.requests)), (1, 1, 2))
+        self.assertEqual(rows[0]["hot_label"], "Report")
+
+    async def test_mas_uses_only_homepage_news_cards_and_main_article(self):
+        index, = endpoints("mas")
+        self.assertEqual(index, "https://www.mas.gov.sg/")
+        url = address("mas", HTML["mas"][0])
+        nav = '<a href="/news/media-releases/2024/stale">Old navigation link</a>'
+        card = ('<div class="mas-card-news__body"><div class="mas-ancillaries">'
+                f'<div>14 December 2026</div></div><a href="{url}">Card title</a></div>')
+        page = ('<h1>MAS logo</h1><main><h1>New release</h1><div class="mas-ancillaries">'
+                '<span>Published Date: 14 December 2026</span></div>'
+                f'<div class="_mas-typeset mas-rte-content">{PARAGRAPHS}<p>*****</p></div></main>')
+        rows, stats = await self.run_source("mas", {index: f'<main>{nav}{card}</main>', url: page})
+        self.assertEqual(stats["article"], 1)
+        self.assertEqual(rows[0]["hot_label"], "New release")
+        self.assertEqual(rows[0]["source_record"]["article_date"], "2026-12-14")
+        self.assertEqual(rows[0]["article_date"], "2026-12-14")
+        self.assertNotIn("***", rows[0]["content"])
 
     async def test_rbi_current_releases_not_starved_by_annual_chapters(self):
         annual, notices = endpoints("rbi")
@@ -180,6 +240,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stats["lead"], 1)
                 self.assertEqual(rows[0]["content"], "")
                 self.assertEqual(rows[0]["article_credit"], "Author")
+                if source == "nature_news":
+                    self.assertEqual(rows[0]["summary"], "Unverified teaser")
                 self.assertEqual(rows[0]["article_published_at"], "2026-12-14T03:10:00+00:00")
                 self.assertEqual(stats["errors"][0]["stage"], "detail")
         rows, stats = await self.run_source("science_news", {
@@ -218,7 +280,8 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
     async def test_news_section_and_public_body_are_required(self):
         for source, css in (("science_news", "article-body"), ("nature_news", "c-article-body")):
             target = address(source, FEED[source])
-            markup = f'<meta name="dc.type" content="News"><div class="{css}">{PARAGRAPHS}</div>'
+            markup = (f'<meta name="dc.type" content="News"><meta name="access" content="Yes">'
+                      f'<div class="{css}">{PARAGRAPHS}</div>')
             rows, stats = await self.run_source(source, {endpoints(source)[0]: feed(target), target: markup})
             self.assertEqual(stats["article"], 1)
             self.assertIn("Evidence 1", rows[0]["content"])
@@ -227,6 +290,80 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(articles.extract(source, target, restricted)[1], "unconfirmed_section")
             hidden = markup.replace("<p>", '<p aria-hidden="true">')
             self.assertNotIn("content", articles.extract(source, target, hidden)[0])
+
+    async def test_nature_guest_navigation_is_independent_of_access_and_challenge(self):
+        url = address("nature_news", FEED["nature_news"])
+        markup = ('<meta name="access" content="Yes"><meta name="dc.type" content="News">'
+                  f'<nav>Log in</nav><div class="c-article-body">{PARAGRAPHS}'
+                  '<div data-ad-slot="inline"><p>Promoted product</p>'
+                  '<a href="https://doi.org/10.1234/marketing">Sponsor</a></div></div>')
+        fields, reason = articles.extract("nature_news", url, markup)
+        self.assertIsNone(reason)
+        self.assertIn("Evidence 1", fields["content"])
+        self.assertNotIn("Promoted product", fields["content"])
+        self.assertEqual(fields["attachments"], [])
+        self.assertEqual(articles.extract("nature_news", url, "<title>Client Challenge</title>"),
+                         ({}, "unavailable"))
+
+    async def test_nature_long_access_preview_is_never_full_text(self):
+        url = address("nature_news", FEED["nature_news"])
+        for marker in ('<meta name="access" content="No">', '<div class="app-access-wall">Sign in</div>',
+                       '<div data-test="access-teaser">Preview</div>', '<div class="article__teaser"></div>'):
+            markup = ('<meta name="dc.type" content="News">' + marker
+                      + f'<div class="c-article-body">{PARAGRAPHS * 4}</div>')
+            fields, reason = articles.extract("nature_news", url, markup)
+            self.assertEqual(reason, "restricted")
+            self.assertNotIn("content", fields)
+
+    async def test_nature_open_research_is_separate_from_news_and_not_a_preview(self):
+        url = address("nature_research", FEED["nature_research"])
+        page = ('<meta name="dc.type" content="OriginalPaper"><meta name="access" content="Yes">'
+                '<meta name="dc.date" content="2026-12-09"><div class="c-article-body">'
+                f'<section data-title="Main"><h2 id="Sec1">Main</h2>{PARAGRAPHS}</section>'
+                '<section data-title="References"><h2 id="Bib1">References</h2><p>Reference</p></section></div>')
+        fields, reason = articles.extract("nature_research", url, page)
+        self.assertIsNone(reason)
+        self.assertEqual(fields["access"], "free")
+        self.assertEqual(fields["article_date"], "2026-12-09")
+        self.assertNotIn("Reference", fields["content"])
+        for markup in (page.replace('content="Yes"', 'content="No"'),
+                       page.replace('name="access"', 'name="unknown"'),
+                       page.replace("OriginalPaper", "Erratum"), page.replace("Sec1", "Abs1")):
+            self.assertNotIn("content", articles.extract("nature_research", url, markup)[0])
+        corrections = feed(url).replace("Headline", "Publisher Correction: Old paper").encode()
+        self.assertEqual(list(articles.feed_items("nature_research", corrections)), [])
+
+    async def test_nature_identity_redirect_keeps_public_address_and_stops(self):
+        url = address("nature_news", FEED["nature_news"])
+        other = url.replace("04090-z", "04068-x")
+        xml = feed(url).replace("</channel>", f"<item><link>{other}</link><title>More</title></item></channel>")
+
+        async def read(target, *args):
+            if target == endpoints("nature_news")[0]:
+                return transport.Response(xml.encode(), xml, target, 200, {})
+            self.assertEqual(target, url)
+            return transport._redirect(target, "https://idp.nature.com/authorize?code=sensitive", 303)
+
+        with (patch.object(transport, "_read", side_effect=read) as request,
+              patch.object(transport.RequestPacer, "__call__", return_value=None)):
+            rows, stats = await expansion.collect("nature_news", limit=2)
+        self.assertEqual((request.await_count, stats["lead"], stats["skipped_after_refusal"]), (2, 2, 1))
+        self.assertEqual(stats["errors"], [
+            {"stage": "detail", "reason": "identity_redirect", "url": url, "status": 303}
+        ])
+        self.assertNotIn("sensitive", repr((rows, stats)))
+
+    async def test_mas_maintenance_wins_over_links_and_article_markup(self):
+        index, = endpoints("mas")
+        url = address("mas", HTML["mas"][0])
+        interrupted = (f'<title> Maintenance </title><a href="{url}">News</a>'
+                       f'<div class="mas-rich-text">{PARAGRAPHS}</div>')
+        rows, stats = await self.run_source("mas", {index: interrupted})
+        self.assertEqual(rows, [])
+        self.assertEqual(stats["errors"], [
+            {"stage": "index", "reason": "maintenance", "url": index, "status": 200}
+        ])
+        self.assertEqual(articles.extract("mas", url, interrupted), ({}, "maintenance"))
 
     async def test_cma_first_release_and_revision_are_separate(self):
         target = address("uk_cma", HTML["uk_cma"][0])
@@ -325,6 +462,14 @@ class SourceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["attachments"][0]["page_count"], 7)
         self.assertIn("Page 5\nAmount 14 HKD million", rows[0]["content"])
         self.assertNotIn("Page 6", rows[0]["content"])
+        full = await pdf_sample.sample(raw.getvalue(), full=True)
+        self.assertEqual(len(full["pages"]), 7)
+        self.assertIn("Amount 16 HKD million", full["pages"][-1]["text"])
+        pdf.add_blank_page(width=300, height=300)
+        incomplete = BytesIO()
+        pdf.write(incomplete)
+        with self.assertRaisesRegex(ValueError, "pdf_incomplete"):
+            await pdf_sample.sample(incomplete.getvalue(), full=True)
         with self.assertRaisesRegex(ValueError, "invalid_pdf"):
             await pdf_sample.sample(b"%PDF-" + b"x" * pdf_sample.MAX_BYTES)
 

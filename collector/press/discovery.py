@@ -8,6 +8,8 @@ from urllib.parse import urljoin, urlsplit
 from bs4 import BeautifulSoup
 from lxml import etree
 
+from collector.article_cleanup import feed_summary
+
 from .sources import target
 
 
@@ -71,6 +73,8 @@ def feed_items(source, raw, channel=None):
             continue
         row = _row(source, url, item.findtext("{*}title"))
         if source == "indianexpress":
+            if summary := feed_summary(item.findtext("{*}description")):
+                row["summary"] = summary
             author = item.findtext("{http://purl.org/dc/elements/1.1/}creator")
             if author and author.strip():
                 row["article_credit"] = " ".join(author.split())[:160]

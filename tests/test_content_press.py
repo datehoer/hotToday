@@ -252,6 +252,66 @@ class Layouts(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(error["status"], 403 if reason == "http_403" else 200)
             self.assertEqual(stats["attempted"], 0)
 
+    def test_indianexpress_ad_slots_are_removed_after_checking_access(self):
+        url = "https://indianexpress.com/article/technology/news/item-11005057/"
+        ads = ('<p class="ad-slot">Buy something</p><p id="gpt_ad_IE_ROS_1">Brand</p>'
+               '<p id="taboola-mid-article-personalisation">Partners</p>'
+               '<p>Story continues below advertisement</p>'
+               '<p class="ie-mobile-ad-carousel-wrapper">Carousel</p>')
+        story = (FREE + '<div id="pcl-full-content">' + BODY.replace("</p>", "</p>" + ads, 1)
+                 + '<p>Advertisements are one source of revenue for publishers.</p></div>')
+        clean = extract("indianexpress", story, url)
+        self.assertEqual(clean["content"].split("\n\n"),
+                         TEXT + ["Advertisements are one source of revenue for publishers."])
+        gated = story.replace('class="ad-slot"', 'class="ad-slot paywall"')
+        self.assertEqual(extract("indianexpress", gated, url)["lead_reason"], "restricted")
+        self.assertEqual(clean["access"], "free")
+        for marker in ('<div class="ie-premium-content-block"></div>',
+                       '<div class="subscription-popup">Subscribe to continue</div>',
+                       '<p class="container-wall-exclusive">Hidden body</p>', '<p>Subscribe to continue</p>'):
+            gated = story.replace("</div>", marker + "</div>")
+            self.assertEqual(extract("indianexpress", gated, url)["lead_reason"], "restricted")
+
+    async def test_indianexpress_alternates_channels_and_keeps_free_technology_after_business_timeout(self):
+        indexes = PUBLISHERS["indianexpress"].indexes
+        first = "https://indianexpress.com/article/business/report-11005050/"
+        second = "https://indianexpress.com/article/business/report-11005051/"
+        tech = "https://indianexpress.com/article/technology/news/report-11005052/"
+        raw = rss(first).replace(b"</channel>", f"<item><title>Next</title><link>{second}</link></item></channel>".encode())
+        with patch.object(transport, "fetch", side_effect=[
+            page(indexes["business"], raw), page(indexes["technology"], rss(tech)),
+            transport.FetchError("timeout", first),
+            page(tech, FREE + '<div id="pcl-full-content">' + BODY + '</div>'),
+        ]) as fetch:
+            rows, stats = await press.collect("indianexpress", limit=2)
+        self.assertEqual([row["hot_url"] for row in rows], [first, tech, second])
+        self.assertEqual((stats["lead"], stats["article"], fetch.await_count), (2, 1, 4))
+        self.assertEqual(rows[1]["access"], "free")
+
+    async def test_indianexpress_slow_details_keep_byline_and_stop_the_batch(self):
+        feed = PUBLISHERS["indianexpress"].indexes
+        urls = [f"https://indianexpress.com/article/business/market-report-1100505{i}/" for i in range(2)]
+        items = "".join(f"""<item><title>Report {n}</title><link>{url}</link>
+            <dc:creator>Staff Reporter</dc:creator><description>Teaser</description>
+            <pubDate>Mon, 14 Dec 2026 03:10:00 GMT</pubDate></item>""" for n, url in enumerate(urls))
+        xml = f'<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel>{items}</channel></rss>'
+        for reason, status in (("timeout", None), ("http_403", 403), ("http_429", 429)):
+            with (
+                self.subTest(reason=reason),
+                patch.object(transport, "fetch", side_effect=[
+                    page(feed["business"], xml), transport.FetchError("timeout", feed["technology"]),
+                    transport.FetchError(reason, urls[0], status)
+                ]) as fetch,
+            ):
+                rows, stats = await press.collect("indianexpress", limit=2)
+            self.assertEqual([r["hot_url"] for r in rows], urls)
+            self.assertTrue(all(r["article_credit"] == "Staff Reporter" and r["feed_published_at"]
+                                and "content" not in r and r["article_kind"] == "lead" for r in rows))
+            self.assertEqual((stats["skipped_after_refusal"], fetch.await_count), (1, 3))
+            self.assertEqual([call.kwargs["retries"] for call in fetch.await_args_list], [2, 2, 2])
+            self.assertTrue(all(r["summary"] == "Teaser" for r in rows))
+            self.assertEqual(fetch.await_args_list[0].kwargs["before_request"].seconds, 5)
+
     async def test_stats_cn_partial_batch_isolated_failure(self):
         base = "https://www.stats.gov.cn/sj/zxfb/"
         first, second = [base + f"202612/t20261214_196606{i}.html" for i in (1, 2)]

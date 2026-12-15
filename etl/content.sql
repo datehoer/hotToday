@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS content.collection_run (
 CREATE INDEX IF NOT EXISTS run_ready ON content.collection_run(priority DESC,id) WHERE state IN ('queued','running');
 CREATE INDEX IF NOT EXISTS run_recent ON content.collection_run(source,url,finished_at DESC) WHERE state='ok';
 CREATE INDEX IF NOT EXISTS run_history ON content.collection_run(source,id DESC);
+CREATE INDEX IF NOT EXISTS run_reliability ON content.collection_run(source,finished_at DESC)
+    INCLUDE(state) WHERE url='' AND state IN ('ok','failed');
 CREATE TABLE IF NOT EXISTS content.job_run (
     job_id uuid NOT NULL REFERENCES content.collection_job,
     source text NOT NULL,

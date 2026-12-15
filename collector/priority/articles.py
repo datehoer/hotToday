@@ -7,6 +7,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+from collector.article_cleanup import feed_summary, strip_ads
+
 from .common import clean, html, links, paragraphs, published, table_text, tables_of
 
 INDEX = {
@@ -17,7 +19,7 @@ INDEX = {
 UPDATES = "https://api-docs.deepseek.com/updates/"
 
 
-def feed_items(text, allowed):
+def feed_items(text, allowed, *, excerpts=False):
     if re.search(r"<!DOCTYPE|<!ENTITY", text, re.IGNORECASE):
         return {}
     soup = BeautifulSoup(text, "xml")
@@ -32,11 +34,15 @@ def feed_items(text, allowed):
             stamp = published(clean(item.find("published" if item.name == "entry" else "pubDate")))
             if "article_published_at" in stamp:
                 stamp["feed_published_at"] = stamp["article_published_at"]
-            items[url] = {
-                "title": clean(item.title), "credit": clean(item.find("creator")),
-                "summary": clean(html(clean(item.find("summary") or item.description or item.find("content")))),
-                **stamp,
-            }
+            summary = feed_summary(clean(item.find("summary") or item.description or item.find("content")))
+            if excerpts:
+                encoded = item.find(lambda n: n.name == "encoded"
+                                    and n.namespace == "http://purl.org/rss/1.0/modules/content/")
+                excerpt = feed_summary(clean(encoded))
+                if len(excerpt) > len(summary):
+                    summary = excerpt
+            items[url] = {"title": clean(item.title), "credit": clean(item.find("creator")),
+                          "summary": summary, **stamp}
     return items
 
 
@@ -97,14 +103,25 @@ def _parse_post(source, item, response):
         item.update(when)
     if _restricted(doc):
         return "restricted"
-    for node in doc.select("script,style,aside,nav,footer,[hidden],.related,.advertisement,.ad,.comments"):
+    strip_ads(doc)
+    for node in doc.select("script,style,aside,nav,footer,[hidden],.related,.comments"):
         node.decompose()
     body = doc.select_one({
         "anthropic_engineering": 'article div[class*="_body"], article .article-body',
         "qwen": ("article.post-single .post-content" if item.get("archived") else
                  "article, main .markdown-body, .blog-content"),
-        "ars_ai": "article .post-content, article .article-content, article .entry-content, .post-content",
+        "ars_ai": "article .post-content, article .article-content, article .entry-content",
     }[source])
+    if source == "ars_ai" and not body:
+        body = doc.select_one(".post-content")
+    if source == "ars_ai" and body and (article := body.find_parent("article")):
+        # The same story resumes in a sibling container after each interlude.
+        blocks = [node for node in article.select(".post-content")
+                  if node.find_parent("article") is article and not node.find_parent(class_="post-content")]
+        if len(blocks) > 1:
+            body = doc.new_tag("div")
+            for node in blocks:
+                body.append(node.extract())
     if not body or not body.select_one("p, pre, li"):
         return "missing_text"
     if item.get("summary") and clean(body) == item["summary"]:
@@ -119,7 +136,8 @@ def _parse_post(source, item, response):
         item.update(_ars_fields(body))
         byline = doc.select_one('meta[name="author"]')
         item["credit"] = (item.get("credit") or (byline and byline.get("content"))
-                          or clean(doc.select_one('[rel="author"], .byline .author')))
+                          or clean(doc.select_one('[rel="author"], .byline .author, '
+                                                  'article a[href^="https://arstechnica.com/author/"]')))
     if source == "anthropic_engineering":
         item["model_versions"] = list(dict.fromkeys(re.findall(
             r"Claude (?:Opus|Sonnet|Haiku) \d+(?:\.\d+)?", item["content"])))
@@ -140,7 +158,7 @@ async def news(run, url):
         elif run.source == "qwen":
             items = feed_items(page.text, lambda u: run.allowed(u) and u.startswith("https://qwen.ai/"))
         else:
-            items = feed_items(page.text, run.allowed)
+            items = feed_items(page.text, run.allowed, excerpts=run.source == "ars_ai")
         if not items:
             run.error("index", "empty_index", page.url)
     blocked = False
@@ -159,9 +177,12 @@ async def news(run, url):
                 item.update(credit="Qwen Team", post_id=target.split("id=")[1], feed_channel="qwen_research")
         if run.source == "ars_ai":
             item["feed_channel"] = "ars_ai"
-        if blocked and run.source == "ars_ai":
-            run.stats["skipped_after_refusal"] += 1
-            item["lead_reason"] = "skipped_after_refusal"
+            if not url:
+                # Scheduled and manual source refreshes only read the public feed.
+                # A user-requested single article is a separate, allowlisted operation.
+                item.update(kind="lead", report_type="unverified", lead_reason="rss_only")
+                run.add(target, **item)
+                continue
         if (run.details or url) and not blocked:
             if run.source == "qwen":
                 response = await run.fetch(target, allowed=lambda u, target=target: u.rstrip("/") == target.rstrip("/"))
@@ -173,7 +194,10 @@ async def news(run, url):
                     run.error("parse", problem, response.url, response.status)
                 target = response.url
             else:
-                blocked = run.errors[-1]["status"] in (401, 403, 405, 429)
+                blocked = run.reader.stopped or run.errors[-1]["status"] in (401, 403, 405, 429)
+                if url and not item.get("title"):
+                    # A failed lookup has no feed fields. Preserve the actual request error alone.
+                    continue
         if not item.get("content"):
             item["kind"] = "lead"
             if run.details and run.errors and not item.get("lead_reason"):

@@ -9,8 +9,8 @@ from unittest.mock import patch
 
 from openpyxl import Workbook
 
-from collector import priority, transport
-from collector.priority import articles, benchmarks, economics
+from collector import network, priority, transport
+from collector.priority import articles, benchmarks, bls_data, economics
 
 
 def feed(*urls):
@@ -40,6 +40,7 @@ def workbook():
 
 class Priority(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, HOTDAY_BLS_API_KEY=""))
         self.pages = {}
         self.calls = []
 
@@ -70,12 +71,13 @@ class Priority(unittest.IsolatedAsyncioTestCase):
     async def test_routes_are_source_specific(self):
         self.assertEqual(set(priority.SOURCES), {
             "deepseek_updates", "qwen", "metr", "anthropic_engineering", "mlperf", "ars_ai",
-            "tsmc_ir", "sec_edgar", "bls"})
+            "tsmc_ir", "sec_edgar", "bls", "bls_data"})
         for source, url in {
             "qwen": "https://qwen.ai/blog?id=test&redirect=evil",
             "metr": "https://metr.org/assets/task_results_1_1.yaml",
             "mlperf": "https://github.com/example/inference_results_v6.1/raw/refs/heads/main/summary.xlsx",
             "bls": "https://www.bls.gov/news.release/other.nr0.htm",
+            "bls_data": "https://api.bls.gov/publicAPI/v2/timeseries/data/LNS14000000?year=2026",
             "ars_ai": "https://arstechnica.com/ai/",
             "anthropic_engineering": "https://www.anthropic.com/news/feature",
             "deepseek_updates": "https://api-docs.deepseek.com/news/%2e%2e/",
@@ -162,22 +164,60 @@ class Priority(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[0]["article_published_at"], "2025-09-23T04:00:00+08:00")
         self.assertFalse(priority.accepts("qwen", archived + "?id=other"))
 
-    async def test_ars_reprint_paywall_and_access_error(self):
-        targets = ["https://arstechnica.com/ai/2026/12/" + x + "/" for x in ("one", "two", "three", "four")]
-        self.pages[articles.INDEX["ars_ai"]] = feed(*targets)
-        self.pages[targets[0]] = """<article><div class="post-content"><p>We used method A.</p>
-          <p>Originally appeared at <a href="https://example.org/article">Example</a></p></div></article>"""
-        self.pages[targets[1]] = """<div class="paywall"></div><div class="post-content"><p>Partial.</p></div>"""
-        self.pages[targets[2]] = 405
-        rows, stats = await self.get("ars_ai")
+    async def test_ars_story_resumes_after_interlude_and_keeps_one_byline(self):
+        url = "https://arstechnica.com/ai/2026/12/sample/"
+        self.pages[url] = """<h1>Story</h1><div class="post-content"><p>Banner</p></div>
+          <article><a href="https://arstechnica.com/author/a/">Example Writer</a>
+          <div class="post-content"><div class="post-content"><p>First part.</p></div></div>
+          <aside>Related</aside><div class="post-content"><div id="onetrust-banner-sdk"><p>Cookies</p></div>
+          <div class="related-stories"><p>Recommendations</p></div>
+          <div class="ars-interlude-container"><p>Get this product</p></div>
+          <div class="ad-wrapper"><div class="ad"><p>Promo</p><a href="https://ads.invalid/">Buy</a>
+          <img src="https://ads.invalid/banner.png"></div></div>
+          <p>Advertisement</p><p class="lead">Second part.</p></div></article>
+          <article><div class="post-content"><p>Next story.</p></div></article>"""
+        rows, stats = await self.get("ars_ai", url=url)
         self.assertEqual(stats["article"], 1)
-        self.assertEqual(stats["lead"], 3)
-        self.assertEqual(stats["restricted"], 1)
+        self.assertEqual(rows[0]["content"], "First part.\n\nSecond part.")
+        self.assertEqual(rows[0]["article_credit"], "Example Writer")
+        self.assertEqual(rows[0]["references"], [])
+        self.assertEqual(rows[0]["attachments"], [])
+
+    async def test_ars_batch_uses_one_feed_and_keeps_clean_summaries(self):
+        targets = ["https://arstechnica.com/ai/2026/12/" + x + "/" for x in ("one", "two", "three", "four")]
+        index = articles.INDEX["ars_ai"]
+        self.pages[index] = feed(*targets).replace(
+            "<rss ", '<rss xmlns:content="http://purl.org/rss/1.0/modules/content/" '
+        ).replace("</item>", """<content:encoded><![CDATA[
+            <p>Teaser from the public feed.</p><p class="ad">Buy now</p>
+            <a href="https://example.invalid">Read full article</a> | <a>Comments</a>
+            ]]></content:encoded></item>""", 1)
+        rows, stats = await self.get("ars_ai")
+        self.assertEqual([u for u, _ in self.calls], [index])
+        self.assertIsInstance(self.calls[0][1]["before_request"], transport.RequestPacer)
+        self.assertEqual((stats["lead"], stats["article"], stats["errors"]), (4, 0, []))
+        self.assertTrue(all(not r["content"] and r["lead_reason"] == "rss_only" for r in rows))
         self.assertEqual(rows[0]["article_credit"], "Writer Example")
+        self.assertEqual(rows[0]["summary"], "Teaser from the public feed.")
+        self.assertEqual(rows[1]["summary"], "Preview only")
+
+    async def test_ars_explicit_reprint_paywall_and_access_error(self):
+        target = "https://arstechnica.com/ai/2026/12/story/"
+        self.pages[target] = """<h1>Story</h1><article><div class="post-content"><p>We used method A.</p>
+          <p>Originally appeared at <a href="https://example.org/article">Example</a></p></div></article>"""
+        rows, stats = await self.get("ars_ai", url=target)
+        self.assertEqual(stats["article"], 1)
         self.assertEqual(rows[0]["original_publisher"], "example.org")
         self.assertEqual(rows[0]["report_type"], "reprint")
-        self.assertEqual(stats["errors"][-1]["status"], 405)
-        self.assertNotIn(targets[3], [url for url, _ in self.calls])
+        self.pages[target] = """<h1>Story</h1><div class="paywall"></div><div class="post-content"><p>Partial.</p></div>"""
+        rows, stats = await self.get("ars_ai", url=target)
+        self.assertEqual(stats["restricted"], 1)
+        self.assertEqual(rows[0]["lead_reason"], "restricted")
+        self.pages[target] = 405
+        rows, stats = await self.get("ars_ai", url=target)
+        self.assertFalse(rows)
+        self.assertEqual(stats["errors"][0]["status"], 405)
+        self.assertEqual([u for u, _ in self.calls], [target] * 3)
 
     async def test_metr_dataset_and_invalid_yaml(self):
         file = "https://metr.org/assets/benchmark_results_1_1.yaml"
@@ -289,6 +329,125 @@ results:
         self.pages[address] = "<h1>TSMC February 2026 Revenue Report</h1>"
         rows, _ = await self.get("tsmc_ir", url=address)
         self.assertEqual(rows[0]["article_kind"], "lead")
+
+    async def test_bls_api_keeps_period_precision_units_gaps_and_revisions(self):
+        for url, key in bls_data.URLS.items():
+            data = [{"year": "2025", "period": "M13", "value": "1"},
+                    {"year": "2025", "period": "M10", "value": "-",
+                     "footnotes": [{"code": "X", "text": "Unavailable"}]},
+                    {"year": "2026", "period": "M11", "value": "1.230",
+                     "footnotes": [{"code": "P", "text": "preliminary"}]}]
+            self.pages[url] = json.dumps({"status": "REQUEST_SUCCEEDED",
+                                          "Results": {"series": [{"seriesID": key, "data": data}]}})
+        rows, stats = await self.get("bls_data")
+        self.assertEqual(stats["dataset"], 3)
+        self.assertEqual([r["seasonally_adjusted"] for r in rows], [False, True, True])
+        self.assertTrue(all(r["period"] == "2026-11" and r["event_key"] == r["period"]
+                            and "article_date" not in r for r in rows))
+        latest, gap = rows[0]["tables"][0]["rows"]
+        self.assertEqual(latest["value"], "1.230")
+        self.assertIn("preliminary", rows[0]["content"])
+        self.assertIsNone(gap["value"])
+        self.assertEqual(gap["footnotes"][0]["code"], "X")
+        self.assertEqual(self.calls[0][1]["retries"], 0)
+
+    async def test_bls_api_http_200_errors_never_become_observations(self):
+        url = next(iter(bls_data.URLS))
+        self.pages[url] = '{"status":"REQUEST_NOT_PROCESSED","message":["daily threshold exceeded"]}'
+        rows, stats = await self.get("bls_data")
+        self.assertEqual((rows, stats["api_limit"], len(self.calls)), ([], 1, 1))
+        for wrong in ({"seriesID": "OTHER", "data": []},
+                      {"seriesID": "CUUR0000SA0", "data": [{"year": "2026", "period": "M11", "value": "NaN"}]}):
+            self.pages[url] = json.dumps({"status": "REQUEST_SUCCEEDED", "Results": {"series": [wrong]}})
+            rows, stats = await self.get("bls_data", url=url)
+            self.assertEqual((rows, stats["invalid_series"]), ([], 1))
+
+    async def test_bls_batch_matches_by_id_and_limits_the_requested_series(self):
+        os.environ["HOTDAY_BLS_API_KEY"] = "a" * 32
+        urls = list(bls_data.URLS)
+        entries = [{"seriesID": key, "catalog": {"series_title": "Example"},
+                    "data": [{"year": "2026", "period": "M09", "value": str(i)}]}
+                   for i, key in enumerate(bls_data.SERIES)]
+        for selected, options in ((urls, {}), (urls[:2], {"limit": 2}), (urls[-1:], {"url": urls[-1]})):
+            self.calls.clear()
+            series = [entries[urls.index(u)] for u in reversed(selected)]
+            self.pages[transport.BLS_API] = json.dumps({"status": "REQUEST_SUCCEEDED",
+                                                        "Results": {"series": series}})
+            rows, stats = await self.get("bls_data", **options)
+            self.assertEqual(len(self.calls), 1)
+            endpoint, kwargs = self.calls[0]
+            self.assertEqual(endpoint, transport.BLS_API)
+            self.assertEqual(kwargs["bls_series"], tuple(bls_data.URLS[u] for u in selected))
+            self.assertEqual((stats["attempted"], stats["catalog_series"]), (len(selected), len(selected)))
+            self.assertEqual([r["hot_url"] for r in rows], selected)
+            self.assertEqual([r["tables"][0]["rows"][0]["value"] for r in rows],
+                             [str(urls.index(u)) for u in selected])
+            self.assertNotIn("a" * 32, repr((rows, stats, self.calls)))
+        self.assertFalse(priority.accepts("bls_data", transport.BLS_API))
+
+    async def test_bls_batch_keeps_good_series_but_rejects_duplicates_and_unknown_ids(self):
+        os.environ["HOTDAY_BLS_API_KEY"] = "b" * 32
+        valid = {"seriesID": "LNS14000000", "data": [{"year": "2025", "period": "M11", "value": "4.0"}]}
+        invalid = {"seriesID": "CUUR0000SA0", "data": []}
+        self.pages[transport.BLS_API] = json.dumps({"status": "REQUEST_SUCCEEDED",
+                                                    "Results": {"series": [valid, invalid]}})
+        rows, stats = await self.get("bls_data", include_details=False)
+        self.assertEqual([r["series_id"] for r in rows], ["LNS14000000"])
+        self.assertEqual((stats["lead"], stats["missing_series"], stats["invalid_series"]), (1, 1, 1))
+        for other in (valid, {"seriesID": "UNKNOWN"}):
+            self.pages[transport.BLS_API] = json.dumps({"status": "REQUEST_SUCCEEDED",
+                                                        "Results": {"series": [valid, other]}})
+            rows, stats = await self.get("bls_data")
+            self.assertEqual((rows, stats["invalid_series"]), ([], 1))
+
+    async def test_bls_registration_errors_are_sanitized_and_do_not_start_anonymous_requests(self):
+        key = os.environ["HOTDAY_BLS_API_KEY"] = "c" * 32
+        for reason, message in (("api_registration", "Invalid registration key " + key),
+                                ("api_limit", "Daily threshold reached for registrationkey " + key),
+                                ("api_rejected", "Unknown rejection " + key)):
+            self.calls.clear()
+            self.pages[transport.BLS_API] = json.dumps({"status": "REQUEST_NOT_PROCESSED",
+                                                        "message": [message]})
+            rows, stats = await self.get("bls_data")
+            self.assertEqual((rows, stats[reason], len(self.calls)), ([], 1, 1))
+            self.assertNotIn(key, repr((rows, stats, self.calls)))
+        self.pages[transport.BLS_API] = 403
+        rows, stats = await self.get("bls_data")
+        self.assertEqual((rows, stats["http_403"]), ([], 1))
+        self.assertTrue(all(url == transport.BLS_API for url, _ in self.calls))
+
+    async def test_bls_network_probe_with_credentials_uses_one_anonymous_get(self):
+        os.environ["HOTDAY_BLS_API_KEY"] = "d" * 32
+        url = next(iter(bls_data.URLS))
+        self.pages[url] = 403
+        with network.using(network.Policy(), probe=True):
+            await self.get("bls_data")
+        self.assertEqual([u for u, _ in self.calls], [url])
+        self.assertNotIn("bls_series", self.calls[0][1])
+        self.assertNotIn("d" * 32, repr(self.calls))
+
+    async def test_bls_explicit_pdf_requires_the_right_complete_report(self):
+        from collector.expansion import pdf_sample
+
+        url = "https://www.bls.gov/news.release/pdf/empsit.pdf"
+        for bad in [url + "?id=1", url.replace("empsit", "other"), url.replace("pdf/", "archives/")]:
+            self.assertFalse(priority.accepts("bls", bad))
+        self.pages[url] = b"<html>Not a PDF</html>"
+        rows, stats = await self.get("bls", url=url)
+        self.assertEqual((rows, stats["invalid_pdf"]), ([], 1))
+        self.assertEqual(self.calls[0][1]["types"], {"application/pdf"})
+        self.assertNotIn("bls_series", self.calls[0][1])
+        first = "THE EMPLOYMENT SITUATION — NOVEMBER 2026 " + "Employment rose. " * 15
+        pdf = {"page_count": 2, "pages": [{"page": 1, "text": first}, {"page": 2, "text": "Final page."}]}
+        with patch.object(pdf_sample, "sample", return_value=pdf) as parse:
+            rows, stats = await self.get("bls", url=url)
+            parse.assert_awaited_once_with(self.pages[url], full=True)
+            self.assertEqual((stats["article"], rows[0]["period"]), (1, "2026-11"))
+            self.assertTrue(rows[0]["content"].endswith("Final page."))
+            self.assertEqual(rows[0]["attachments"][0]["page_count"], 2)
+            pdf["pages"][0]["text"] = first.replace("THE EMPLOYMENT SITUATION", "CONSUMER PRICE INDEX")
+            rows, stats = await self.get("bls", url=url)
+            self.assertEqual((rows, stats["unexpected_report"]), ([], 1))
 
     async def test_bls_rss_reports_and_blocked_channel(self):
         address = "https://www.bls.gov/news.release/cpi.nr0.htm"

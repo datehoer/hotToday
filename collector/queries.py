@@ -3,18 +3,27 @@
 from datetime import UTC, datetime
 
 from . import articles, boards, jobs, registry
+from .quality import stale as publication_stale
 
 
 def sources(cur, keys):
     cur.execute(
         """SELECT s.source,coalesce(s.interval_override,(config->>'interval_seconds')::int) AS interval_seconds,
       s.next_due,s.interval_override,latest.id AS run_id,latest.state AS last_state,latest.queued_at AS last_attempt_at,
-      latest.stats AS stats,ok.finished_at AS last_success_at,ok.id AS last_success_id
+      latest.stats #- '{network,attempts}' AS stats,ok.finished_at AS last_success_at,ok.id AS last_success_id,
+      to_jsonb(windows) AS reliability
       FROM content.source s
       LEFT JOIN LATERAL (SELECT * FROM content.collection_run r WHERE r.source=s.source AND url=''
              ORDER BY id DESC LIMIT 1) latest ON true
       LEFT JOIN LATERAL (SELECT id,finished_at FROM content.collection_run r WHERE r.source=s.source
              AND url='' AND state='ok' ORDER BY finished_at DESC LIMIT 1) ok ON true
+      LEFT JOIN LATERAL (
+          SELECT count(*) AS runs_7d, count(*) FILTER (WHERE state='ok') AS ok_7d,
+                 count(*) FILTER (WHERE finished_at >= now()-interval '24 hours') AS runs_24h,
+                 count(*) FILTER (WHERE state='ok' AND finished_at >= now()-interval '24 hours') AS ok_24h
+          FROM content.collection_run r WHERE r.source=s.source AND url='' AND state IN ('ok','failed')
+          AND finished_at >= now()-interval '168 hours'
+      ) windows ON true
       WHERE s.source=ANY(%s) ORDER BY s.source""",
         (keys,),
     )
@@ -27,6 +36,8 @@ def sources(cur, keys):
         stats = row.get("stats") or {}
         row["stats"] = {k: v for k, v in stats.items() if k != "errors"}
         row["error_count"] = len(stats.get("errors", []))
+        quality = stats.get("quality") or {}
+        row["publication_stale"] = publication_stale(quality)
         row["status"] = (
             "disabled"
             if not spec["enabled"]
@@ -37,13 +48,13 @@ def sources(cur, keys):
             else "unseen"
             if not ok
             else "stale"
-            if not fresh
+            if not fresh or row["publication_stale"]
             else "partial"
-            if row["error_count"]
+            if quality.get("issues", row["error_count"]) or quality.get("detail") in ("restricted", "failed", "partial")
             else "healthy"
         )
         row["data_status"] = (
-            "missing" if not ok else "stale" if last == "failed" or not fresh else "fresh"
+            "missing" if not ok else "stale" if last == "failed" or not fresh or row["publication_stale"] else "fresh"
         )
         row["last_item_count"] = stats.get("board_items", stats.get("stored"))
         row["last_error"] = next(iter(stats.get("errors", [])), {}).get("reason")
@@ -179,9 +190,11 @@ def quality(cur, keys, days):
         sum(coalesce((stats->>'new_articles')::int,0)) AS new_articles,
         sum(coalesce((stats->>'updated_articles')::int,0)) AS updated_articles,
         sum(coalesce((stats->>'lead')::int,0)) AS leads,
+        sum(coalesce((stats #>> '{quality,summaries}')::int,0)) AS summaries,
         sum(coalesce((stats->>'dataset')::int,0)) AS datasets,
         sum(coalesce((stats->>'missing_text')::int,0)+coalesce((stats->>'missing_text_or_title')::int,0)) AS missing_text,
-        sum(jsonb_array_length(coalesce(stats->'errors','[]'))) AS errors
+        sum(coalesce((stats #>> '{quality,issues}')::int,
+                     jsonb_array_length(coalesce(stats->'errors','[]')))) AS errors
         FROM content.collection_run WHERE source=ANY(%s) AND state IN ('failed','ok')
         AND queued_at >= CURRENT_DATE-(%s-1) GROUP BY source,day ORDER BY day DESC,source""",
         (keys, days),
