@@ -190,6 +190,28 @@ class Layouts(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(extract("federalreserve", content.replace("202609", "202613"), fed)
                          ["article_kind"], "lead")
 
+    async def test_brasil_printed_clock_is_independent_of_metadata_and_feed(self):
+        url = "https://agenciabrasil.ebc.com.br/economia/noticia/2026-12/opening-prices"
+        index = rss(url, "<pubDate>Tue, 15 Dec 2026 17:07:00 -0300</pubDate>")
+        byline = '<div>Publicado em <span>15/12/2026</span> - 17:07</div>'
+        updated = '<div>Atualizado em 15/12/2026 - 17:36</div>'
+        meta = '<meta property="article:published_time" content="2026-12-15T20:07:00-03:00">'
+        html = (TITLE + meta + '<main><aside>Publicado em 14/12/2026 - 11:30</aside>' + byline + updated
+                + FEEDS["agenciabrasil"][1].format(BODY) + '</main>')
+        with patch.object(transport, "fetch", side_effect=[
+            page(PUBLISHERS["agenciabrasil"].indexes["news"], index), page(url, html)
+        ]):
+            [row], _ = await press.collect("agenciabrasil")
+        self.assertEqual(row["visible_published_at"], "2026-12-15T17:07-03:00")
+        self.assertEqual(row["article_published_at"], "2026-12-15T20:07:00-03:00")
+        self.assertEqual(row["feed_published_at"], "2026-12-15T17:07:00-03:00")
+        self.assertEqual(row["source_record"]["hot_url"], url)
+        self.assertEqual(row["content"], "\n\n".join(TEXT))
+        for replacement in ("", byline.replace("15/12", "32/12"), byline.replace("<div>", "<div hidden>"),
+                            byline + '<div>Publicado em 15/12/2026 às 17:08</div>'):
+            item = extract("agenciabrasil", html.replace(byline, replacement), url)
+            self.assertIsNone(item["visible_published_at"])
+
     async def test_unnews_guid_and_new_body_container(self):
         url = "https://news.un.org/en/story/2026/12/1169002"
         index = rss(url.replace("/en/", "/feed/view/en/"), f"<guid>{url}</guid>")

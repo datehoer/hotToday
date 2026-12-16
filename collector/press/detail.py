@@ -4,6 +4,7 @@ import json
 import re
 from datetime import date, datetime
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 
@@ -124,6 +125,26 @@ def _publication(soup, source, meta, url):
     if source in {"diyicaijing", "stats_cn"}:
         return {"article_published_at": parsed.isoformat() + "+08:00"}
     return {"article_date": parsed.date().isoformat()}
+
+
+def _brasil_visible_time(soup):
+    """Read the printed byline clock separately from the page metadata and RSS."""
+    region = soup.select_one("main") or soup.select_one("article") or soup.body
+    if not region:
+        return None
+    # Accept the explicit publication label only. An update or a related story
+    # cannot settle the clock when the page shows multiple publication times.
+    dates = set(re.findall(
+        r"\bPublicad[oa]\s+em:?\s+(\d{2}/\d{2}/\d{4})\s*(?:[-–—]|às)\s*(\d{2}:\d{2})(?![:\d])",
+        region.get_text(" ", strip=True), re.I))
+    if len(dates) == 1:
+        day, clock = dates.pop()
+        try:
+            stamp = datetime.strptime(f"{day} {clock}", "%d/%m/%Y %H:%M")
+        except ValueError:
+            return None
+        return stamp.replace(tzinfo=ZoneInfo("America/Sao_Paulo")).isoformat(timespec="minutes")
+    return None
 
 
 def _metadata(soup, source, meta, url):
@@ -247,6 +268,9 @@ def extract(source: str, markup: str, url: str, *, index_title: str = "") -> dic
             block["data-hotday-qa"] = ""
     for node in soup.select(_NOISE):
         node.decompose()
+    if source == "agenciabrasil":
+        # Null records a failed or ambiguous check. Older exports lack this key.
+        fields["visible_published_at"] = _brasil_visible_time(soup)
     if source == "arxiv":
         abstract = re.sub(r"^Abstract:\s*", "", text(soup.select_one(PRESS[source].body)))
         if len(abstract) >= 160:
