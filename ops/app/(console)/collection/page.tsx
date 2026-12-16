@@ -31,7 +31,7 @@ import {
 import type { Translate } from "@/lib/i18n"
 import { changeCollection } from "./actions"
 import { NetworkPanel } from "./network"
-import { label, rate, Requests, RunQuality } from "./run-quality"
+import { fullTextRate, label, rate, Requests, RunQuality } from "./run-quality"
 
 type Params = {
   source?: string
@@ -188,6 +188,7 @@ async function Overview({ query }: { query: Params }) {
               t("Status", "状态"),
               t("Last success", "上次成功"),
               t("24h success", "24 小时成功率"),
+              t("24h full text", "24 小时全文率"),
               t("7d success", "7 天成功率"),
               t("Board items", "热榜条目"),
               t("Articles", "正文"),
@@ -225,9 +226,23 @@ async function Overview({ query }: { query: Params }) {
                   </p>
                 )}
               </TableCell>
-              <TableCell>{when(t, s.last_success_at)}</TableCell>
+              <TableCell>
+                {when(t, s.last_success_at)}
+                {s.enabled && (
+                  <p
+                    className={
+                      s.data_status === "fresh"
+                        ? "text-xs text-muted-foreground"
+                        : "text-xs text-amber-700 dark:text-amber-400"
+                    }
+                  >
+                    {label(t, s.data_status)}
+                  </p>
+                )}
+              </TableCell>
               {[
                 rate(s, "24h"),
+                fullTextRate(s),
                 rate(s, "7d"),
                 s.stats.board_items,
                 s.stats.article,

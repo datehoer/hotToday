@@ -11,7 +11,8 @@ def sources(cur, keys):
         """SELECT s.source,coalesce(s.interval_override,(config->>'interval_seconds')::int) AS interval_seconds,
       s.next_due,s.interval_override,latest.id AS run_id,latest.state AS last_state,latest.queued_at AS last_attempt_at,
       latest.stats #- '{network,attempts}' AS stats,ok.finished_at AS last_success_at,ok.id AS last_success_id,
-      to_jsonb(windows) AS reliability
+      to_jsonb(windows) - 'article_24h' - 'lead_24h' AS reliability,
+      jsonb_build_object('articles',windows.article_24h,'leads',windows.lead_24h) AS full_text_24h
       FROM content.source s
       LEFT JOIN LATERAL (SELECT * FROM content.collection_run r WHERE r.source=s.source AND url=''
              ORDER BY id DESC LIMIT 1) latest ON true
@@ -20,7 +21,11 @@ def sources(cur, keys):
       LEFT JOIN LATERAL (
           SELECT count(*) AS runs_7d, count(*) FILTER (WHERE state='ok') AS ok_7d,
                  count(*) FILTER (WHERE finished_at >= now()-interval '24 hours') AS runs_24h,
-                 count(*) FILTER (WHERE state='ok' AND finished_at >= now()-interval '24 hours') AS ok_24h
+                 count(*) FILTER (WHERE state='ok' AND finished_at >= now()-interval '24 hours') AS ok_24h,
+                 coalesce(sum((stats->>'article')::int) FILTER
+                    (WHERE details AND finished_at >= now()-interval '24 hours'),0) AS article_24h,
+                 coalesce(sum((stats->>'lead')::int) FILTER
+                    (WHERE details AND finished_at >= now()-interval '24 hours'),0) AS lead_24h
           FROM content.collection_run r WHERE r.source=s.source AND url='' AND state IN ('ok','failed')
           AND finished_at >= now()-interval '168 hours'
       ) windows ON true

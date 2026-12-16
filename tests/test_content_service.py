@@ -360,6 +360,7 @@ class Database(unittest.TestCase):
         latest = self.call("GET", "/sources/demo/latest?include=metadata")
         self.assertEqual(latest["reliability"], dict(runs_24h=2, ok_24h=1, runs_7d=3, ok_7d=2))
         self.assertEqual(latest["status"], "partial")
+        self.assertEqual(latest["full_text_24h"], {"articles": 0, "leads": 1})
         self.assertEqual(latest["items"][0]["summary"], "Public summary")
         self.assertNotIn("content", latest["items"][0])
         self.assertEqual(latest["stats"]["quality"]["content"], "summary")

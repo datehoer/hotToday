@@ -27,6 +27,8 @@ def fetch(spec, plugins=None):
         data = board_http.fetch(spec, plugins)
     if isinstance(data, dict) and "data" in data:
         data = data["data"]
+    if spec["key"] == "yiche" and not plugins.extract_items("yiche", data):
+        raise EmptyBoard
     if plugins.empty_board(spec["key"], data):
         raise EmptyBoard
     return data

@@ -2,6 +2,9 @@ import type { Counts, Source } from "@/lib/collector"
 import type { Translate } from "@/lib/i18n"
 
 const labels: Record<string, [string, string]> = {
+  fresh: ["Current", "最新"],
+  stale: ["Stale", "已过期"],
+  missing: ["No data", "暂无数据"],
   ok: ["OK", "正常"],
   partial: ["Partial", "部分可用"],
   unknown: ["Unknown", "待确认"],
@@ -40,9 +43,20 @@ export function rate(s: Source, window: "24h" | "7d") {
   return `${Math.round((1000 * ok) / runs) / 10}% (${ok}/${runs})`
 }
 
+export function fullTextRate(s: Source) {
+  const counts = s.full_text_24h
+  if (!counts) return "—"
+  const total = counts.articles + counts.leads
+  return total
+    ? `${Math.round((1000 * counts.articles) / total) / 10}% (${counts.articles}/${total})`
+    : "—"
+}
+
 export function RunQuality({ s, t }: { s: Source; t: Translate }) {
   const q = s.stats.quality
   const metrics = [
+    [t("Data freshness", "数据时效"), label(t, s.data_status)],
+    [t("24h full text", "24 小时全文率"), fullTextRate(s)],
     [t("Index", "列表"), label(t, q?.index)],
     [t("Detail", "详情"), label(t, q?.detail)],
     [t("Saved content", "入库内容"), label(t, q?.content)],
@@ -54,7 +68,7 @@ export function RunQuality({ s, t }: { s: Source; t: Translate }) {
       className="grid gap-3 rounded-xl border p-4 text-sm"
       aria-label={t("Collection quality", "采集质量")}
     >
-      <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-5">
+      <dl className="grid grid-cols-2 gap-4 sm:grid-cols-3 xl:grid-cols-4">
         {metrics.map(([name, value]) => (
           <div key={name}>
             <dt className="text-xs text-muted-foreground">{name}</dt>
@@ -95,6 +109,12 @@ export function RunQuality({ s, t }: { s: Source; t: Translate }) {
         {t(
           "Success counts completed batch runs with saved results, including summaries. Single articles and network tests are excluded.",
           "成功率按已结束的批量采集计算。保存摘要也计为成功，单篇请求与网络测试不计入。"
+        )}
+      </p>
+      <p className="text-xs text-muted-foreground">
+        {t(
+          "Full text is the share of articles among articles and leads saved by batch detail runs in the last 24 hours. Datasets and paper abstracts are excluded. A dash means no eligible items.",
+          "全文率按近 24 小时请求正文的批量任务计算，等于全文篇次除以全文与线索总篇次。仅有摘要的线索计入分母，数据集和论文摘要不计。无样本时显示横线。"
         )}
       </p>
     </section>

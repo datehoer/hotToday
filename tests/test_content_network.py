@@ -515,6 +515,27 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BoardTests(unittest.TestCase):
+    def test_yiche_refreshes_time_and_rejects_business_errors(self):
+        spec = plugins._load(plugins.SOURCES_DIR / "yiche", True)
+        mod = spec["func"].__globals__
+        row = {"title": "New story", "pcLinkUrl": "https://www.yiche.com/1",
+               "shareData": {"title": "New story", "link": "https://www.yiche.com/1"}}
+        with (patch.object(mod["requests"], "get") as call,
+              patch.dict(mod, time=MagicMock()) as env):
+            env["time"].time.side_effect = [10, 10, 3610, 3610]
+            call.return_value.json.return_value = {"status": "1", "data": [row]}
+            self.assertEqual(boards.fetch(spec), [row])
+            self.assertEqual(boards.fetch(spec), [row])
+            self.assertEqual([r.kwargs["headers"]["x-timestamp"] for r in call.call_args_list],
+                             ["10000", "3610000"])
+        with patch.object(mod["requests"], "get") as call:
+            for bad in ({"status": "11006"}, {"status": "0", "data": [row]},
+                        {"status": "1", "data": []}, {"status": "1", "data": [{}]}):
+                call.return_value.json.return_value = bad
+                with self.assertRaises(mod["YicheResponseError"]):
+                    boards.fetch({**spec, "retries": 0})
+
+
     def test_get_board_does_not_change_default_plugin(self):
         spec = plugins._load(plugins.SOURCES_DIR / "yna", True)
         original = spec["func"].__globals__["requests"]

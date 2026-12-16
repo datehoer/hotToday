@@ -71,6 +71,7 @@ export type Source = {
   error_count: number
   last_error?: string | null
   publication_stale?: boolean
+  full_text_24h?: { articles: number; leads: number }
   reliability?: {
     runs_24h: number
     ok_24h: number

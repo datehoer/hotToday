@@ -35,9 +35,20 @@ headerEncryptKeys = [
         "cid": "750"
     }
 ]
-timestamp = int(time.time()*1000)
 article_url = "https://mapi.yiche.com/web_api/information_api/api/v1/news_article/articles_flow_ranking"
 video_url = "https://mapi.yiche.com/web_api/player_api/api/v1/index/videos_flow_ranking"
+
+
+class YicheResponseError(ValueError):
+    """A business error must not replace the last usable board."""
+
+
+def _valid_item(row):
+    share = row.get("shareData") if isinstance(row, dict) else None
+    return (isinstance(share, dict) and isinstance(row.get("title"), str)
+            and bool(row["title"].strip()) and isinstance(share.get("title"), str)
+            and bool(share["title"].strip()) and isinstance(share.get("link"), str)
+            and share["link"].startswith(("http://", "https://")))
 
 
 def get_cidgcid():
@@ -47,6 +58,8 @@ def get_cidgcid():
     return dd
 
 def get_yiche_data():
+    # The queue worker keeps the module loaded across hourly runs.
+    timestamp = int(time.time() * 1000)
     cidgcid = get_cidgcid()
     advertPage = get_cidgcid()+str(int(time.time()*1000))
     article_st = 'cid=' + str(cid) + '&param={"adTime":"2024-01-21","adCigdcid":"' + cidgcid + '"}'
@@ -103,8 +116,14 @@ def get_yiche_data():
         "Referrer-Policy": "no-referrer-when-downgrade"
     }
     article_res = requests.get(article_url, params=article_params, headers=article_headers, timeout=30)
-    article_res_json = article_res.json()
-    return article_res_json
+    article_res.raise_for_status()
+    result = article_res.json()
+    if not isinstance(result, dict) or str(result.get("status")) != "1":
+        raise YicheResponseError("Yiche rejected the ranking request")
+    rows = result.get("data")
+    if not isinstance(rows, list) or not rows or not all(_valid_item(row) for row in rows):
+        raise YicheResponseError("Missing or invalid Yiche ranking entries")
+    return result
 # video_res = requests.get(video_url, params=video_params, headers=video_headers)
 # video_res_json = video_res.json()
 # video_data = []
