@@ -22,6 +22,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
+import { BackupStatus } from "@/components/backup-status"
 import { CapacityStatus } from "@/components/capacity-status"
 import { StorageStatus } from "@/components/storage-status"
 import { count, type Translate } from "@/lib/i18n"
@@ -90,6 +91,7 @@ export default async function Status() {
       <div className="flex flex-col gap-5 p-4 md:p-6">
         <PageTitle title={t("Status", "状态")} />
         <StorageStatus />
+        <BackupStatus />
         <CapacityStatus />
 
         <div className="grid gap-3 sm:grid-cols-3 md:gap-4">

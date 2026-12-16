@@ -1,0 +1,28 @@
+[Unit]
+Description=Create and read back an encrypted HotDay recovery point
+After=network-online.target docker.service
+Before=hottoday-window.service
+Wants=network-online.target
+StartLimitIntervalSec=4h
+StartLimitBurst=3
+
+[Service]
+Type=oneshot
+User=openclaw
+WorkingDirectory=/opt/hotday-backup
+Environment=PYTHONPATH=/srv/projects/hotToday/.venv/lib/python3.12/site-packages
+EnvironmentFile=/etc/hottoday-window.env
+Restart=on-failure
+RestartSec=12min
+ExecStart=/usr/bin/python3 -B /opt/hotday-backup/daily.py --daily
+TimeoutStartSec=90min
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=1450M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hotday-backup /home/openclaw/.config/gws
+PrivateTmp=yes
+InaccessiblePaths=-/run/docker.sock
+UMask=0077

@@ -1,0 +1,8 @@
+[Unit]
+Description=Create and read back an encrypted HotDay recovery point
+[Timer]
+OnCalendar=*-*-* 18:25:00 UTC
+AccuracySec=25s
+Persistent=true
+[Install]
+WantedBy=timers.target

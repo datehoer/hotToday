@@ -1,0 +1,8 @@
+[Unit]
+Description=Verify the latest private HotDay cloud archives
+[Timer]
+OnCalendar=*-*-* *:17:00 UTC
+AccuracySec=25s
+Persistent=true
+[Install]
+WantedBy=timers.target

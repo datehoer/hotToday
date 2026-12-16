@@ -1,0 +1,24 @@
+[Unit]
+Description=Verify the latest private HotDay cloud archives
+After=network-online.target docker.service
+Wants=network-online.target
+
+
+[Service]
+Type=oneshot
+User=openclaw
+WorkingDirectory=/opt/hotday-backup
+Environment=PYTHONPATH=/srv/projects/hotToday/.venv/lib/python3.12/site-packages
+
+ExecStart=/usr/bin/python3 -B /opt/hotday-backup/audit.py
+TimeoutStartSec=12min
+Nice=15
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+MemoryMax=384M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/hotday-backup /home/openclaw/.config/gws
+PrivateTmp=yes
+InaccessiblePaths=-/run/docker.sock
+UMask=0077
