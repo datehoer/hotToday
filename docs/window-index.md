@@ -2,7 +2,7 @@
 
 `python -m etl.window_index` 默认只读预览。它按数据库的 UTC 日期减 30 天，取当天零点的 Unix 秒数作为固定下界。例如周一建好后，新话题会自动进入索引。下周一轮换前，索引会多覆盖约一周的数据。查询仍须按请求当时的实际起始秒筛选。错过一次轮换只会让索引变大。
 
-窗口只给 `public.hot_topic` 建部分 HNSW 索引。它保留全部话题、原始 1536 维向量、全量索引和现有检索开关。采集、应用启动和迁移均不会自动建窗口、启用检索或删除索引。每个保留的窗口都会增加写入成本和磁盘占用。
+窗口只给 `public.hot_topic` 建部分 HNSW 索引。它保留全部话题、原始 1536 维向量和现有检索开关。轮换只管理登记过的近期窗口。采集、应用启动和迁移均不会自动建窗口、启用检索或删除索引。每个保留的窗口都会增加写入成本和磁盘占用。
 
 ## 先在隔离库试用
 
@@ -41,17 +41,25 @@
    python -m etl.window_index --activate "$CUTOFF" --apply
    ```
 
-## 每周轮换与回退
+## 自动轮换与回退
 
-完成演练后，可让已有调度器每周一低峰期调用一次。以下 cron 例子按调度器时区 03:15 运行，建议固定为 UTC。替换项目路径、挂载点和空间门槛。凭据保留在受保护的配置中。
+`python -m etl.weekly_window` 使用原有登记表和管理锁。按最近一个 UTC 周日零点向前取 30 天，同一周期重复执行复用已有窗口。如果有更新的人工激活窗口，就保留它。仅在带 `--apply` 时写入。单次手动命令 `etl.window_index` 仍以当天 UTC 零点计算，不自动清理。
 
-```cron
-15 3 * * 1 cd /opt/hotToday && /opt/hotToday/.venv/bin/python -m etl.window_index --apply --db-mount /data --min-free-gib 50
-```
+1. 核对本机数据库容器的数据卷、宿主机挂载点、目标库和 `SELECT system_identifier FROM pg_control_system()`。专用连接需要执行该函数的权限。轮换任务检查集群编号、数据库名、主库状态、默认表空间、数据目录设备号和可用空间。示例适用于本机 Docker 映射 TCP 端口和已核实的本地数据卷。迁移数据库或修改卷后重新核对，禁止仅通过改编号来绕过检查。
+2. 配置以下 systemd 示例前，核实服务账号、代码目录、解释器、数据目录、挂载点和空间阈值。将集群编号写入仅管理员可修改的 `/etc/hottoday-window.env`，格式为 `WINDOW_CLUSTER_ID=十进制编号`。数据库凭据沿用本地配置，不放在服务文件或命令参数中。已有库只需确认已安装 `etl/window_index.sql`。在主机上先做只读预览。
 
-- 这条命令并发新建、登记并切换窗口。同一 UTC 日重跑会复核已有索引，已激活时返回 `current`。需要每次人工验收时给定时命令增加 `--build-only`。任务持有跨事务的会话锁。重复任务返回 `busy`，不修改数据库。其他维护工具也应协调使用 `pg_try_advisory_lock(hashtext('rank_store.window_index'), 1)`，避免同时改动表和登记信息。
-- **回退**　先停用定时任务。用上一条已激活记录的截止秒执行 `python -m etl.window_index --activate "$PREVIOUS_CUTOFF" --apply`。切换和回退都不会改写话题。没有可用回退窗口时关闭 API 的后台对照开关，原有检索仍可使用。
-- **清理**　没有自动删除。检查上面的登记表后，先运行 `python -m etl.window_index --retire "$OLD_CUTOFF"`，再给同一命令添加 `--apply`。每次只处理一个已登记、早于活跃窗口的索引，保留活跃窗口和最近一次使用的回退窗口。未激活过的候选不能充当回退窗口。命令会检查三个索引的定义和 OID，再把待清理索引临时改为随机名、复核身份并并发删除，最后清理这一条登记记录。不要按名称前缀批量删除。
+   ```sh
+   python -m etl.weekly_window --cluster-id "$WINDOW_CLUSTER_ID" --database hotday \
+       --data-dir /srv/dbs/postgres-main/data --db-mount / --min-free-gib 16
+   ```
+
+3. 将 `deploy/systemd/hottoday-window.service` 和 `hottoday-window.timer` 安装到 `/etc/systemd/system/`。检查预览结果后执行 `systemctl daemon-reload` 和 `systemctl enable --now hottoday-window.timer`。每周日 19:20 UTC（北京时间周一 03:20）运行，错过时补触发。检查 `systemctl list-timers hottoday-window.timer` 和 `journalctl -u hottoday-window.service`。不要再同时安装 cron。
+4. 开始前要求可用空间至少 16 GiB。数据库会话限定维护内存 256 MiB，关闭并行建索引。并发创建后复核定义、对象编号、有效状态和时间范围，确认余弦检索计划选择候选且能返回结果，才激活。切换后再校验，保留当前窗口和最近激活过的一个回退窗口。仅淘汰比当前旧且超出保留范围的已登记索引。首次上线只有一个窗口时无需补造第二份。之前手动创建的未激活候选、身份不符或中断残留会使任务失败，需要人工检查。若切换已成功而清理中断，已激活的窗口继续服务。
+5. 回退前先停定时器并确认服务已退出。使用 `python -m etl.window_index --activate "$PREVIOUS_CUTOFF"` 预览，再按需添加 `--apply`。没有回退窗口时关闭网站的后台对照，精确搜索仍可工作。手动清理单个较旧的登记窗口使用 `python -m etl.window_index --retire "$OLD_CUTOFF"` 预览，确认后加 `--apply`。
+
+## 可选的全量向量索引
+
+`etl/schema.sql` 初始化话题表时保留完整向量，不再创建 `idx_hot_topic_embedding`，也不移除已有对象。若发现业务需要全量余弦距离排序，先核对索引是否存在、磁盘、WAL、备份和写入负载，再在维护窗口用 psql 自动提交模式单独运行 `etl/embedding_full_hnsw.sql`。同名对象会让命令停止。老备份可能带有该索引的定义，恢复时应核对清单。逻辑恢复后，核对登记表中的 OID 与重建的索引一致，再开启后台对照和定时器。
 
 ## 失败排查
 

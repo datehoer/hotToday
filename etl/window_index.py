@@ -185,14 +185,14 @@ def _retire(cur, windows, target, apply):
     return {"action": "retire", "index_name": target.name, "cutoff": target.cutoff}
 
 
-def _rotate(cur, apply, activate, retire, build_only):
+def _rotate(cur, apply, activate, retire, build_only, *, scheduled_cutoff=None):
     installed = _preflight(cur)
     if not installed and (apply or activate is not None or retire is not None):
         raise ValueError("apply etl/window_index.sql first")
     windows = _registry(cur) if installed else []
     cutoff = retire if retire is not None else activate
     if cutoff is None:
-        cutoff = _required(cur) // DAY * DAY
+        cutoff = scheduled_cutoff if scheduled_cutoff is not None else _required(cur) // DAY * DAY
     name = _name(cutoff)
     existing = next((w for w in windows if w.cutoff == cutoff), None)
     if retire is not None:

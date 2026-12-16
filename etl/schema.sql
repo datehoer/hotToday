@@ -28,8 +28,8 @@ CREATE TABLE IF NOT EXISTS hot_topic (
     CONSTRAINT hot_topic_source_title_key UNIQUE (source, title)
 );
 
-CREATE INDEX IF NOT EXISTS idx_hot_topic_embedding
-    ON hot_topic USING hnsw (embedding vector_cosine_ops);
+-- Keep original vectors for exact search. A full HNSW is opt-in only
+-- (embedding_full_hnsw.sql). Never remove an existing index on startup.
 CREATE INDEX IF NOT EXISTS idx_hot_topic_last_seen
     ON hot_topic (last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_hot_topic_url

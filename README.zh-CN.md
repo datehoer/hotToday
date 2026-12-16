@@ -84,7 +84,7 @@ PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG
 python task.py
 ```
 
-建表脚本需要 pgvector。各来源快照表和 `ops` 运行表由爬虫创建。将 `python task.py` 配置为每小时整点运行；Docker 入口每次启动同样只执行一轮。挂载仓库后，下一轮会使用更新的来源代码；改变镜像依赖时需要重新构建。
+建表脚本需要 pgvector。话题保留原始向量，全量话题 HNSW 仅在需要时手动创建。详见[近期索引轮换与恢复](docs/window-index.md)。各来源快照表和 `ops` 运行表由爬虫创建。将 `python task.py` 配置为每小时整点运行；Docker 入口每次启动同样只执行一轮。挂载仓库后，下一轮会使用更新的来源代码；改变镜像依赖时需要重新构建。
 
 ## 来源插件
 

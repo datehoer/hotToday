@@ -260,17 +260,18 @@ class JobTests(unittest.TestCase):
             SELECT embedding=%s::vector FROM public.hot_topic WHERE id=ANY(%s) ORDER BY id
         """, (str(VECTOR), self.ids)), [(True,), (None,), (None,)])
 
-    def test_full_and_half_hnsw_and_pending_plans(self):
+    def test_no_default_full_hnsw_and_optional_half_and_pending_plans(self):
         self.add("v", vector=VECTOR)
         self.add("null")
         with self.conn, self.conn.cursor() as cur:
             cur.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off")
-            for order, expected in (
-                    ("embedding <=> %s::vector", "idx_hot_topic_embedding"),
-                    ("embedding::halfvec(1536) <=> %s::halfvec(1536)", "idx_hot_topic_embedding_half_hnsw")):
-                cur.execute("EXPLAIN (COSTS OFF) SELECT id FROM public.hot_topic ORDER BY " + order +
-                            " LIMIT 1", (str(VECTOR),))
-                self.assertIn("using " + expected + " on", " ".join(row[0] for row in cur.fetchall()))
+            cur.execute("SELECT to_regclass('public.idx_hot_topic_embedding')")
+            self.assertIsNone(cur.fetchone()[0])
+            cur.execute("""EXPLAIN (COSTS OFF) SELECT id FROM public.hot_topic
+                           ORDER BY embedding::halfvec(1536) <=> %s::halfvec(1536) LIMIT 1""",
+                        (str(VECTOR),))
+            self.assertIn("using idx_hot_topic_embedding_half_hnsw on",
+                          " ".join(row[0] for row in cur.fetchall()))
             cur.execute("""EXPLAIN (COSTS OFF) SELECT id FROM public.hot_topic
                            WHERE embedding IS NULL ORDER BY id LIMIT 1""")
             self.assertIn("idx_hot_topic_embedding_pending", " ".join(row[0] for row in cur.fetchall()))

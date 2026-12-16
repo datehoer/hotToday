@@ -1,0 +1,18 @@
+[Unit]
+Description=Verify and rotate the HotToday recent vector index
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=openclaw
+WorkingDirectory=/srv/projects/hotToday
+EnvironmentFile=/etc/hottoday-window.env
+ExecStart=/srv/projects/hotToday/.venv/bin/python -B -m etl.weekly_window --cluster-id ${WINDOW_CLUSTER_ID} --database hotday --data-dir /srv/dbs/postgres-main/data --db-mount / --min-free-gib 16 --apply
+TimeoutStartSec=135min
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ProtectHome=yes
+Nice=12
+UMask=0077

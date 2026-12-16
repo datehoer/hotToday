@@ -84,7 +84,7 @@ PGPASSWORD="$PG_PASSWORD" psql -h "$PG_HOST" -p "$PG_PORT" -U "$PG_USER" -d "$PG
 python task.py
 ```
 
-The schema requires pgvector. Source snapshot tables and the `ops` run tables are created by the crawler. Schedule `python task.py` at the start of each hour; the Docker entrypoint also runs one round per invocation. A mounted checkout lets the next round pick up source changes; rebuild the image when its dependencies change.
+The schema requires pgvector. Exact search keeps the original vectors. The full topic HNSW is optional. See [weekly rotation and recovery](docs/window-index.md). Source snapshot tables and the `ops` run tables are created by the crawler. Schedule `python task.py` at the start of each hour; the Docker entrypoint also runs one round per invocation. A mounted checkout lets the next round pick up source changes; rebuild the image when its dependencies change.
 
 ## Source plugins
 

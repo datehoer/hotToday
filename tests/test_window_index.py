@@ -261,3 +261,75 @@ class PostgresTests(unittest.TestCase):
             self.query(f"SELECT pg_advisory_unlock({window.LOCK})")
         self.assertEqual(self.active(), [])
         self.assertEqual(self.snapshot(), self.original)
+
+    def weekly(self, days_ago=0, *, apply=True, **overrides):
+        from etl import weekly_window as weekly
+
+        cluster, folder = self.query(
+            "SELECT system_identifier, current_setting('data_directory') FROM pg_control_system()"
+        )[0]
+        mount = next(p for p in Path(folder).parents if p.is_mount())
+        args = dict(cluster_id=cluster, database=self.params["dbname"], data_dir=folder,
+                    db_mount=str(mount), min_free_gib=1)
+        args.update(overrides)
+        with closing(psycopg2.connect(**self.params)) as conn, \
+                patch.object(window, "_required", return_value=self.since - days_ago * window.DAY):
+            return weekly.run(conn, apply=apply, **args)
+
+    def test_weekly_preview_rollover_repeat_and_preserve_fallback(self):
+        self.query(MIGRATION)
+        first = self.weekly(14)["cutoff"]
+        second = self.weekly(7)["cutoff"]
+        self.assertEqual(second, first + 7 * window.DAY)
+        preview = self.weekly(apply=False)
+        self.assertEqual(preview["would_retire"], [window._name(first)])
+        self.assertEqual(self.active(), [(second,)])
+        applied = self.weekly()
+        self.assertEqual(applied["retired"], preview["would_retire"])
+        self.assertEqual(applied["retained"], [applied["index_name"], window._name(second)])
+        self.assertEqual(self.weekly()["action"], "current")
+        self.assertEqual(self.query("SELECT to_regclass(%s)", (window._name(first),)), [(None,)])
+        self.run_window(apply=True, activate=second)
+        self.assertEqual(self.active(), [(second,)])
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_weekly_refuses_wrong_host_low_disk_busy_and_unmanaged(self):
+        self.query(MIGRATION)
+        for override in (dict(cluster_id=1), dict(database="other"), dict(min_free_gib=10**9)):
+            with self.assertRaises(ValueError):
+                self.weekly(**override)
+        self.query(f"SELECT pg_advisory_lock({window.LOCK})")
+        with self.assertRaisesRegex(ValueError, "busy"):
+            self.weekly()
+        self.query(f"SELECT pg_advisory_unlock({window.LOCK})")
+        self.assertEqual(self.active(), [])
+        previous = self.weekly(7)["cutoff"]
+        self.query("CREATE INDEX idx_hot_topic_window_1 ON public.hot_topic(id)")
+        with self.assertRaisesRegex(ValueError, "unmanaged"):
+            self.weekly()
+        self.assertEqual(self.active(), [(previous,)])
+
+    def test_weekly_preserves_manual_candidate_and_current_newer_than_sunday(self):
+        self.query(MIGRATION)
+        first = self.rotate(10)
+        self.rotate(5, build_only=True)
+        with self.assertRaisesRegex(ValueError, "staged"):
+            self.weekly()
+        self.assertEqual(self.active(), [(first,)])
+        self.run_window(apply=True, activate=self.cutoff - 5 * window.DAY)
+        current = self.rotate()
+        self.assertEqual(self.weekly()["action"], "current")
+        self.assertEqual(self.active(), [(current,)])
+        self.assertEqual(self.snapshot(), self.original)
+
+    def test_weekly_failed_probe_keeps_both_existing_windows(self):
+        self.query(MIGRATION)
+        previous = self.weekly(14)["cutoff"]
+        active = self.weekly(7)["cutoff"]
+        with patch("etl.weekly_window._probe", side_effect=ValueError("probe failed")):
+            with self.assertRaisesRegex(ValueError, "probe failed"):
+                self.weekly()
+        self.assertEqual(self.active(), [(active,)])
+        self.assertEqual(self.query("SELECT cutoff FROM rank_store.window_index ORDER BY cutoff LIMIT 2"),
+                         [(previous,), (active,)])
+        self.assertEqual(self.snapshot(), self.original)
