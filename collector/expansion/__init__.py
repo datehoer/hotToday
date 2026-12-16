@@ -17,6 +17,7 @@ class _Run:
         self.source = source
         self.limit = limit
         self.details = details
+        self.recent = None
         self.reader = news_reader.NewsReader(source)
         self.rows = []
         self.errors = []
@@ -101,18 +102,32 @@ async def _articles(run, url):
     else:
         items = await _discover(run)
     blocked = run.reader.stopped
-    for target, row in items.items():
-        if url and target != url:
-            continue
+    candidates = {u:r for u,r in items.items() if not url or u == url}
+    order = list(candidates)[:run.limit]
+    cached = {}
+    for target in order:
+        row = candidates[target]
         row["source_record"] = {k:v for k,v in row.items() if k in (
             "hot_label","hot_url","article_published_at","article_date","article_credit","doi"
         )}
+        if run.recent is not None and not row.get("restricted_feed_item") and not row.get("content"):
+            if saved := run.recent.lookup(row["source_record"], run.stats):
+                cached[target] = saved
+    selected = run.recent.select([u for u in order if u not in cached]) if run.recent else order
+    for target in selected + [u for u in order if u not in selected]:
+        row = candidates[target]
+        if target in cached:
+            run.add(cached[target])
+            continue
         if SITES[source].kind=="feed":
             row["feed_channel"]=source
         if source == "meti" and target.startswith("https://www.meti.go.jp/press/"):
             row["language"] = "ja"
         if row.get("restricted_feed_item"):
             run.error("detail", "restricted", target)
+        elif target not in selected and not row.get("content"):
+            row["lead_reason"] = "deferred"
+            run.stats["deferred"] += 1
         elif run.details and source != "cna" and not blocked and not row.get("content"):
             response = await run.fetch(target, stage="detail", allowed=lambda u: accepts(source, u),
                                        max_bytes=4 * 1024 * 1024)
@@ -144,8 +159,9 @@ async def _articles(run, url):
             run.stats["skipped_after_refusal"] += 1
             row["lead_reason"] = "skipped_after_refusal"
         run.add(row)
-        if run.stats["attempted"] >= run.limit:
-            break
+    if run.recent:
+        positions = {u: i for i, u in enumerate(order)}
+        run.rows.sort(key=lambda r: positions[r.get("discovery_url") or r["hot_url"]])
 
 
 _DATASETS = {"hkexnews": datasets.hkexnews, "bcb": datasets.bcb,
@@ -153,9 +169,10 @@ _DATASETS = {"hkexnews": datasets.hkexnews, "bcb": datasets.bcb,
 
 
 async def collect(source: str, *, limit: int = 25, url: str | None = None,
-                  board: list[dict] | None = None, include_details: bool = True
+                  board: list[dict] | None = None, include_details: bool = True, recent=None
                   ) -> tuple[list[dict], dict]:
     run = _Run(source, 1 if url is not None else limit, include_details)
+    run.recent = recent if include_details and not url else None
     if source not in SOURCES or (url is not None and not accepts(source, url)):
         run.error("route", "route_rejected", url or "")
     elif disabled_reason(source):

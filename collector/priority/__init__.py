@@ -66,10 +66,11 @@ _HANDLERS = {
 
 
 async def collect(source: str, *, limit: int = 25, url: str | None = None,
-                  board: list[dict] | None = None, include_details: bool = True
+                  board: list[dict] | None = None, include_details: bool = True, recent=None
                   ) -> tuple[list[dict], dict]:
     """Read at most limit events, or exactly the requested public item when supplied."""
     run = Run(source, 1 if url else limit, include_details, lambda u: accepts(source, u))
+    run.recent = recent if include_details and not url else None
     if source not in SOURCES or (url is not None and not run.allowed(url)):
         run.error("route", "route_rejected", url or "")
     elif limit > 0:

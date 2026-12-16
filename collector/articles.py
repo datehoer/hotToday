@@ -153,6 +153,8 @@ def present(v, full=True, tables=True):
             "original_publisher",
             "discovery_url",
             "fetched_at",
+            "reused_detail",
+            "detail_checked_at",
             "event_key",
             "content_status",
             "summary",

@@ -1,5 +1,6 @@
 """Release events, engineering posts and AI reporting."""
 
+import json
 import re
 from collections import Counter
 from datetime import datetime
@@ -89,8 +90,8 @@ def _ars_fields(body):
     return {"report_type": "editorial"}
 
 
-def _parse_post(source, item, response):
-    doc = html(response.text)
+def _parse_post(source, item, response, *, public_html=None):
+    doc = html(response.text if public_html is None else public_html)
     headline = clean(doc.h1) or item.get("title") or clean(doc.title)
     item["title"] = headline
     stamp = doc.select_one('meta[property="article:published_time"]')
@@ -109,7 +110,7 @@ def _parse_post(source, item, response):
         node.decompose()
     body = doc.select_one({
         "anthropic_engineering": 'article div[class*="_body"], article .article-body',
-        "qwen": ("article.post-single .post-content" if item.get("archived") else
+        "qwen": ("article.post-single .post-content" if item.get("archived") or public_html is not None else
                  "article, main .markdown-body, .blog-content"),
         "ars_ai": "article .post-content, article .article-content, article .entry-content",
     }[source])
@@ -146,6 +147,41 @@ def _parse_post(source, item, response):
     return None if item["content"] else "missing_text"
 
 
+def _refused(run):
+    error = run.errors[-1]
+    return (run.reader.stopped or error["status"] in (401, 403, 405, 429, 451)
+            or error["reason"] in ("challenge", "login_required", "access_denied"))
+
+
+async def _qwen_public(run, item, page):
+    # Same public document as the blog reader. The original URL remains the article identity.
+    slug = item["post_id"]
+    endpoint = f"https://qwen.ai/api/v2/article/?language=en-US&path={slug}&type=qwen_ai"
+    result = await run.fetch(endpoint, allowed=lambda u: u == endpoint)
+    if not result:
+        item["lead_reason"] = run.errors[-1]["reason"]
+        return None  # The request failure is already recorded by Run.fetch.
+    try:
+        envelope = json.loads(result.text)
+    except (ValueError, RecursionError):
+        envelope = None
+    data = envelope.get("data") if isinstance(envelope, dict) else None
+    if (not isinstance(data, dict) or envelope.get("success") is not True
+            or data.get("type") != "qwen_ai" or data.get("language") != "en-US"
+            or data.get("path") != slug or not isinstance(data.get("content"), str)):
+        return "invalid_public_article"
+    candidate = dict(item)
+    reason = _parse_post("qwen", candidate, page, public_html=data["content"])
+    if reason:
+        return reason
+    body = candidate["content"]
+    if len(body) < 300 or len(body.split("\n\n")) < 2 or body.strip() == item.get("summary"):
+        return "missing_text"
+    item.update(candidate, detail_source="qwen_public_article")
+    run.stats["public_articles"] += 1
+    return None
+
+
 async def news(run, url):
     if url:
         items = {url: {"title": ""}}
@@ -167,6 +203,10 @@ async def news(run, url):
         run.stats["attempted"] += 1
         item["source_record"] = {"hot_url":target, **{k:v for k,v in item.items()
                                   if k in ("title","article_date","article_published_at","feed_published_at","credit")}}
+        if run.recent is not None and (saved := run.recent.lookup(item["source_record"], run.stats)):
+            run.rows.append(saved)
+            run.stats["article"] += 1
+            continue
         if run.source == "anthropic_engineering":
             item.update(publisher="Anthropic", credit="Anthropic")
         if run.source == "qwen":
@@ -182,6 +222,9 @@ async def news(run, url):
                 item.update(kind="lead", report_type="unverified", lead_reason="rss_only")
                 run.add(target, **item)
                 continue
+        if blocked and run.source == "qwen":
+            item["lead_reason"] = "skipped_after_refusal"
+            run.stats["skipped_after_refusal"] += 1
         if (run.details or url) and not blocked:
             if run.source == "qwen":
                 response = await run.fetch(target, allowed=lambda u, target=target: u.rstrip("/") == target.rstrip("/"))
@@ -189,12 +232,17 @@ async def news(run, url):
                 response = await run.fetch(target)
             if response:
                 problem = _parse_post(run.source, item, response)
+                if (run.source == "qwen" and not item.get("archived") and problem == "missing_text"
+                        and re.search(r'"renderMode"\s*:\s*"CSR"', response.text)):
+                    problem = await _qwen_public(run, item, response)
+                    if item.get("lead_reason"):
+                        blocked = _refused(run)
                 if problem:
                     run.error("parse", problem, response.url, response.status)
                 target = response.url
             else:
                 error = run.errors[-1]
-                blocked = run.reader.stopped or error["status"] in (401, 403, 405, 429)
+                blocked = _refused(run)
                 if run.source == "ars_ai" and error["reason"] in (
                         "subpool_unconfigured", "subpool_auth", "subpool_connect", "timeout", "network"):
                     blocked = True

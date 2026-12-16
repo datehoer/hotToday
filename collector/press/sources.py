@@ -25,7 +25,7 @@ PRESS = {
         "/news/rss.xml", True, ":scope > p, :scope > ul > li",
     ),
     "anthropic": PressSource(
-        "Anthropic", "www.anthropic.com", r"/(?:(?:news|research)/(?!(?:announcements|features|security|partnerships|product|policy)/?$)[a-z0-9-]+|claude-[a-z0-9-]+)/?",
+        "Anthropic", "www.anthropic.com", r"/(?!(?:news/safeguards)/?$)(?:(?:news|research)/(?!(?:announcements|features|security|partnerships|product|policy)/?$)[a-z0-9-]+|claude-[a-z0-9-]+)/?",
         'article div[class*="_body"]', "/news",
     ),
     "deepmind": PressSource(
@@ -121,7 +121,8 @@ PUBLISHERS = {
         r"/(?:world|business|technology|global-development|science|environment|media|society|"
         r"politics|us-news|australia-news|uk-news)/20[0-9]{2}/[a-z]{3}/[0-3][0-9]/[a-z0-9-]+/?",
         '.article-body-commercial-selector > p, [data-gu-name="body"] > p, '
-        'article [itemprop="articleBody"] > p',
+        'article [itemprop="articleBody"] > p, .article-body-commercial-selector > section[data-hotday-qa] '
+        '> div[data-spacefinder-role="nested"] > :is(h2, p)',
         {key: f"https://www.theguardian.com/{section}/rss" for key, section in _GUARDIAN.items()},
     ),
     "aljazeera": Publisher(
@@ -263,7 +264,8 @@ def _metadata(key, group):
 SOURCES = {key: _metadata(key, group) for group, keys in _GROUPS.items() for key in keys}
 
 _GOOGLE_BLOG = (
-    r"/innovation-and-ai/models-and-research/(?:google-deepmind|gemini-models|google-research)"
+    r"/innovation-and-ai/(?:models-and-research/(?:google-deepmind|gemini-models|google-research)"
+    r"|technology/developers-tools)"
     r"/[a-z0-9-]+/?"
 )
 

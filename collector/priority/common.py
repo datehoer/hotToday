@@ -1,5 +1,7 @@
 """Shared I/O, provenance and HTML helpers for priority sources."""
 
+import asyncio
+import os
 from collections import Counter
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -85,6 +87,8 @@ def table_text(tables):
 class Run:
     def __init__(self, source, limit, details, allowed):
         self.source, self.limit, self.details = source, limit, details
+        self.recent = None
+        self.deadline = None
         self.reader = news_reader.NewsReader(source)
         self.allowed = allowed
         self.rows = []
@@ -99,7 +103,17 @@ class Run:
 
     async def fetch(self, url, stage="detail", *, allowed=None, **kwargs):
         try:
+            if self.source == "qwen":
+                if self.deadline is None:
+                    budget = int(os.getenv("HOTDAY_SOURCE_TIMEOUT", "240"))
+                    self.deadline = asyncio.get_running_loop().time() + max(budget * .9, budget - 5)
+                async with asyncio.timeout_at(self.deadline):
+                    return await self.reader.fetch(url, allowed=allowed or self.allowed, stage=stage, **kwargs)
             return await self.reader.fetch(url, allowed=allowed or self.allowed, stage=stage, **kwargs)
+        except TimeoutError:
+            self.reader.stopped = True
+            self.error(stage, "source_timeout", url)
+            return None
         except transport.FetchError as error:
             self.error(stage, error.reason, error.url or url, error.status)
             return None

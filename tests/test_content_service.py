@@ -444,6 +444,47 @@ class Database(unittest.TestCase):
         last = self.call("GET", "/sources/demo/history")["items"]
         self.assertEqual([(v["id"], v["attempts"]) for v in last], [(first["id"], 2)])
 
+    def test_scheduled_reuse_never_renews_check_time_or_creates_versions(self):
+        from collections import Counter
+        from collector import detail_cache
+        record = {"hot_url": URI, "title": "Example"}
+        async def collect(*args, recent=None, **kwargs):
+            stats = Counter()
+            row = recent.lookup(record, stats) if recent else None
+            return [row or example(source_record=record)], dict(stats)
+
+        self.site.collect.side_effect = collect
+        with patch.dict(detail_cache.HOURS, demo=3):
+            self.submit(mode="force")
+            self.assertTrue(worker.once())
+            for i in range(2):
+                with db.transaction() as cur:
+                    jobs.submit(cur, sources=["demo"], trigger="scheduled", max_age_seconds=0)
+                self.assertTrue(worker.once())
+                with db.transaction() as cur:
+                    cur.execute("""SELECT ri.observed, v.payload, r.stats FROM content.run_item ri
+                                   JOIN content.article_version v ON v.id=ri.version_id
+                                   JOIN content.collection_run r ON r.id=ri.run_id ORDER BY r.id DESC LIMIT 1""")
+                    row = cur.fetchone()
+                    self.assertEqual(row["stats"]["reused_details"], 1)
+                    self.assertNotIn("reused_detail", row["payload"])
+                    if not i:
+                        checked = row["observed"]["detail_checked_at"]
+                    self.assertEqual(row["observed"]["detail_checked_at"], checked)
+                    cur.execute("SELECT count(*) AS n FROM content.article_version")
+                    self.assertEqual(cur.fetchone()["n"], 1)
+            with db.transaction() as cur:
+                cur.execute("UPDATE content.collection_run SET finished_at=now()-interval '5 hours' "
+                            "WHERE id=(SELECT min(id) FROM content.collection_run)")
+                jobs.submit(cur, sources=["demo"], trigger="scheduled", max_age_seconds=0)
+            self.assertTrue(worker.once())
+            with db.transaction() as cur:
+                cur.execute("SELECT stats FROM content.collection_run ORDER BY id DESC LIMIT 1")
+                self.assertNotIn("reused_details", cur.fetchone()["stats"])
+            self.submit(mode="force")
+            self.assertTrue(worker.once())
+            self.assertNotIn("recent", self.site.collect.await_args.kwargs)
+
     def test_scheduled_batches_measure_cache_age_from_submission(self):
         self.submit(mode="force")
         self.assertTrue(worker.once())

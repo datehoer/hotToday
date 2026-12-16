@@ -149,6 +149,47 @@ class Layouts(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             list(feed_items("bbc", b'<!DOCTYPE rss [<!ENTITY entity "bad">]><rss/>'))
 
+    def test_verified_layouts_and_editorial_leads(self):
+        heise = ('<body data-ad-unit="site"><article id="meldung"><div class="article-content">'
+                 + BODY + '<div data-ad-unit="slot"><p>Sponsored</p></div></div></article></body>')
+        article = extract("heise", heise, "https://www.heise.de/news/test-123.html")
+        self.assertEqual(article["content"], "\n\n".join(TEXT))
+        qa = ('<div class="article-body-commercial-selector"><figure data-spacefinder-type='
+              '"model.dotcomrendering.pageElements.QAndAExplainerBlockElement">'
+              '<div data-spacefinder-role="nested"><h2>What happened?</h2>' + BODY +
+              '<figure><p>Caption</p></figure></div></figure></div>')
+        story = extract("guardian", qa, "https://www.theguardian.com/world/2026/dec/14/example")
+        self.assertTrue(story["content"].startswith("What happened?"))
+        self.assertNotIn("Caption", story["content"])
+        self.assertFalse(press.accepts("anthropic", "https://www.anthropic.com/news/safeguards"))
+        self.assertTrue(press.accepts("anthropic", "https://www.anthropic.com/news/safeguards-update"))
+        google = "https://blog.google/innovation-and-ai/technology/developers-tools/"
+        self.assertTrue(press.accepts("deepmind", google + "model-release/"))
+        self.assertFalse(press.accepts("deepmind", google + "model-release/more/"))
+        self.assertFalse(press.accepts("deepmind", google.replace("developers-tools", "misc") + "release/"))
+        self.assertEqual(extract("unnews", "<main/>", "", index_title="Security Council LIVE: debate")
+                         ["lead_reason"], "live_page")
+        self.assertEqual(extract("yna", "<main/>", "", index_title="(URGENT) Headline")
+                         ["lead_reason"], "breaking_news")
+        self.assertEqual(extract("techcabal", '<div class="entry-content"><div id="tc-newsletter-embed">'
+                                 + BODY + "</div></div>", "")["lead_reason"], "newsletter")
+
+    def test_short_official_statements_require_source_evidence(self):
+        joint = "https://openai.com/index/joint-statement-example"
+        markup = '<main><h1>Joint statement on research</h1>' + PAGES["openai"][1].format(
+            "<p>" + " ".join(TEXT[:3]) + "</p>") + "</main>"
+        self.assertEqual(extract("openai", markup, joint)["release_type"], "short_statement")
+        self.assertEqual(extract("openai", markup, joint.replace("joint-statement-", ""))
+                         ["article_kind"], "lead")
+        self.assertEqual(extract("openai", markup + '<div class="paywall"></div>', joint)
+                         ["lead_reason"], "restricted")
+        fed = "https://www.federalreserve.gov/newsevents/pressreleases/other20261120a.htm"
+        link = "/data/sfos/files/senior-financial-officer-survey-202609.pdf"
+        content = f'<div id="article"><div class="col-sm-8"><p>{TEXT[0]}</p><a href="{link}">PDF</a></div></div>'
+        self.assertEqual(extract("federalreserve", content, fed)["article_kind"], "article")
+        self.assertEqual(extract("federalreserve", content.replace("202609", "202613"), fed)
+                         ["article_kind"], "lead")
+
     async def test_unnews_guid_and_new_body_container(self):
         url = "https://news.un.org/en/story/2026/12/1169002"
         index = rss(url.replace("/en/", "/feed/view/en/"), f"<guid>{url}</guid>")

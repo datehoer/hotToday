@@ -66,6 +66,7 @@ def submit(
                 JOIN content.article_version v ON v.id=ri.version_id
                 WHERE r.source=%s AND r.state='ok' AND r.details AND v.kind<>'lead'
                   AND coalesce(ri.observed->>'article_kind','')<>'lead'
+                  AND NOT (ri.observed ? 'reused_detail')
                   AND %s IN (r.url,v.payload->>'hot_url',v.payload->>'discovery_url',v.payload->>'canonical_url')
                 ORDER BY r.finished_at DESC LIMIT 1""",
                 (key, url),

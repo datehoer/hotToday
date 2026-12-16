@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from lxml import etree
 
 from collector import news_reader, transport
+from collector.article_cleanup import EDITORIAL_LEADS
 
 from .detail import extract
 from .discovery import board_items, feed_items, html_items, non_news, ons_releases
@@ -160,19 +161,24 @@ class _Run:
                     attachment["content"] = fields.pop("implementation_note")
                 row.update(fields)
 
-    async def detail(self, row, include_details):
-        self.stats["attempted"] += 1
-        url, channel = row["hot_url"], row.get("feed_channel")
+    @staticmethod
+    def record(row):
         # Keep the publisher's index fields before detail extraction changes the title or URL.
-        row["source_record"] = {k:v for k,v in row.items() if k in (
+        return {k:v for k,v in row.items() if k in (
             "hot_label","hot_url","feed_channel","feed_published_at","article_date","article_credit"
         )}
+
+    async def detail(self, row, include_details):
+        url, channel = row["hot_url"], row.get("feed_channel")
         page = None
         if include_details:
             page = await self.read(url, "detail", channel)
             if not page:
                 if self.source in ("dawn", "indianexpress") and channel and row["hot_label"]:
-                    row.update(article_kind="lead", lead_reason="detail_unavailable")
+                    reason = "detail_unavailable" if any(
+                        e["stage"] == "detail" and e["url"] == url for e in self.errors
+                    ) else "skipped_after_refusal"
+                    row.update(article_kind="lead", lead_reason=reason)
                     return row
                 return None
             final_url = target(self.source, page.url)
@@ -180,7 +186,7 @@ class _Run:
                 self.error("detail", "route_rejected", url, channel=channel, page=page)
                 return None
             try:
-                row.update(extract(self.source, page.text, final_url))
+                row.update(extract(self.source, page.text, final_url, index_title=row["hot_label"]))
             except (ValueError, RecursionError):
                 self.error("parse", "malformed_detail", url, channel=channel, page=page)
                 return None
@@ -191,7 +197,10 @@ class _Run:
             if row.get("article_title") and (not row["hot_label"] or self.source in PRESS):
                 row["hot_label"] = row["article_title"]
             if reason := row.get("lead_reason"):
-                self.error("parse", reason, url, channel=channel, page=page)
+                if reason in EDITORIAL_LEADS:
+                    self.stats[reason] += 1
+                else:
+                    self.error("parse", reason, url, channel=channel, page=page)
         else:
             row.update(article_kind="lead", lead_reason="index_only")
         if not row["hot_label"]:
@@ -206,13 +215,31 @@ class _Run:
 
 
 async def collect(source: str, *, limit: int = 25, url: str | None = None,
-                  board: list[dict] | None = None, include_details: bool = True) -> tuple[list[dict], dict]:
+                  board: list[dict] | None = None, include_details: bool = True, recent=None) -> tuple[list[dict], dict]:
     """Preserve source and channel order. A failed index cannot suppress a sibling channel."""
     if source not in SOURCES or type(limit) is not int or not 1 <= limit <= 25:
         raise ValueError("Unknown press source or invalid limit (1–25)")
     run = _Run(source, limit)
+    if url or not include_details:
+        recent = None
     queue = await run.candidates(board, url)
-    results = await asyncio.gather(*(run.detail(row, include_details) for row in queue))
+    run.stats["attempted"] = len(queue)
+    results = [None] * len(queue)
+    pending = {}
+    for i, row in enumerate(queue):
+        row["source_record"] = run.record(row)
+        if recent is not None:
+            results[i] = recent.lookup(row["source_record"], run.stats)
+        if results[i] is None:
+            pending[row["hot_url"]] = i
+    selected = recent.select(pending) if recent is not None else list(pending)
+    for link in pending.keys() - set(selected):
+        i = pending[link]
+        results[i] = dict(queue[i], article_kind="lead", lead_reason="deferred")
+        run.stats["deferred"] += 1
+    fetched = await asyncio.gather(*(run.detail(queue[pending[u]], include_details) for u in selected))
+    for link, result in zip(selected, fetched):
+        results[pending[link]] = result
     accepted = {}
     for row in results:
         if not row:

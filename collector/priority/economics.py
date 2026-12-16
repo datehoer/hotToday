@@ -75,11 +75,16 @@ def _reported(text, period):
 
 async def _annual_read(run, url):
     page = await run.fetch(url, "dataset", allowed=lambda s: s.rstrip("/") == url.rstrip("/"))
+    run.stats["revenue_table_requests"] += 1
     if not page:
+        run.stats["revenue_table_unavailable"] += 1
         return {}
     data = _annual(page.text, url.rstrip("/").split("/")[-1])
     if not data:
         run.error("dataset", "missing_revenue_table", url)
+        run.stats["revenue_table_unavailable"] += 1
+    else:
+        run.stats["revenue_table_ok"] += 1
     return data
 
 
@@ -116,12 +121,18 @@ async def tsmc(run, url):
                     **published(entry["label"].split(" ")[0]))
             continue
         response = await run.fetch(target)
+        run.stats["release_requests"] += 1
         if not response:
+            run.stats["release_unavailable"] += 1
+            if entry["label"]:
+                run.add(target, entry["label"], kind="lead", credit="TSMC",
+                        lead_reason=run.errors[-1]["reason"], **published(entry["label"].split(" ")[0]))
             continue
         doc = html(response.text)
         title = clean(doc.select_one("h1.node__title, h1"))
         match = REVENUE_TITLE.search(title)
         if not match or not (month := MONTHS.get(match[1][:3].lower())):
+            run.stats["release_unavailable"] += 1
             run.error("parse", "not_monthly_revenue", target)
             continue
         year = match[2]
@@ -140,6 +151,7 @@ async def tsmc(run, url):
             years[year] = await _annual_read(run, annual_url)
         tables = tables_of(body) if body else []
         parts = [table_text(tables)]
+        run.stats["release_ok" if has_release else "release_unavailable"] += 1
         if has_release:
             # Keep the release in ordinary article exports, including its original units.
             parts.insert(0, prose)

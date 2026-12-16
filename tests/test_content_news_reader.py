@@ -46,6 +46,31 @@ class NewsReaderTests(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.dict(os.environ, HOTDAY_CF_SCRAPER_KEY=KEY, HOTDAY_SOURCE_TIMEOUT="240"))
         self.enterContext(patch.object(news_reader, "INTERVAL", 0))
 
+    async def test_scheduled_batches_rotate_and_keep_feed_order(self):
+        from datetime import UTC, datetime
+        from collector.detail_cache import Recent
+        for key, site, feed, prefix, story, limit in (
+            ("dawn", press, DAWN_FEED, "https://www.dawn.com/news/20513", STORY, 8),
+            ("science_news", expansion, SCIENCE_FEED, SCIENCE + "-", SCIENCE_PAGE, 4),
+        ):
+            links = [prefix + str(10 + i) for i in range(limit + 2)]
+            async def read(url, **kwargs):
+                return page(url, rss(*links) if url == feed else story)
+            with patch.object(transport, "fetch", side_effect=read) as http:
+                rows, stats = await site.collect(key, recent=Recent(key, {}))
+                self.assertEqual((stats["article"], stats["deferred"]), (limit, 2))
+                self.assertEqual(http.await_count, limit + 1)
+                history = {r["hot_url"]: {"finished_at": datetime.now(UTC), "usable": True, "payload": r}
+                           for r in rows[:limit]}
+                http.reset_mock()
+                more, stats = await site.collect(key, recent=Recent(key, history))
+                self.assertEqual((stats["article"], stats["reused_details"]), (len(links), limit))
+                self.assertEqual(http.await_count, 3)
+                self.assertEqual([r["hot_url"] for r in more], links)
+                self.assertNotIn("reused_detail", rows[0])
+                history[links[0]]["usable"] = False
+                self.assertEqual(Recent(key, history).select(links)[:2], links[-2:])
+
     async def test_dawn_index_redirect_and_following_details_are_serial(self):
         second = "https://www.dawn.com/news/2051347"
         final = "https://www.dawn.com/news/2051346"

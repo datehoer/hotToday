@@ -146,6 +146,33 @@ class Priority(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[1]["model_ids"], ["Example-2"])
         self.assertIn("64K", rows[1]["context_window"][0])
 
+    async def test_qwen_public_document_matches_requested_post(self):
+        url = "https://qwen.ai/blog?id=model-1"
+        api = "https://qwen.ai/api/v2/article/?language=en-US&path=model-1&type=qwen_ai"
+        self.pages[articles.INDEX["qwen"]] = feed(url)
+        self.pages[url] = '<script>{"renderMode":"CSR"}</script>'
+        body = '<article class="post-single"><div class="post-content"><p>' + (
+            "Technical discussion of an experiment. " * 10 + "</p><p>Results.</p></div></article>")
+        data = {"path": "model-1", "type": "qwen_ai", "language": "en-US", "content": body}
+        self.pages[api] = json.dumps({"success": True, "data": data})
+        [result], stats = await self.get("qwen")
+        self.assertEqual((result["hot_url"], stats["public_articles"]), (url, 1))
+        self.assertIn("Results.", result["content"])
+        for change in ({"path": "other"}, {"language": "zh-CN"}, {"type": "other"},
+                       {"content": body.replace("post-content", "paywall")}, {"content": "Preview only"}):
+            self.pages[api] = json.dumps({"success": True, "data": dict(data, **change)})
+            [result], stats = await self.get("qwen")
+            self.assertEqual((result["article_kind"], result["content"]), ("lead", ""))
+
+    async def test_qwen_stops_on_public_endpoint_refusal(self):
+        links = ["https://qwen.ai/blog?id=example-" + str(i) for i in range(2)]
+        self.pages[articles.INDEX["qwen"]] = feed(*links)
+        self.pages[links[0]] = '<script>{"renderMode":"CSR"}</script>'
+        self.pages["https://qwen.ai/api/v2/article/?language=en-US&path=example-0&type=qwen_ai"] = 403
+        rows, stats = await self.get("qwen")
+        self.assertEqual([r["lead_reason"] for r in rows], ["http_403", "skipped_after_refusal"])
+        self.assertEqual((stats["lead"], len(stats["errors"]), len(self.calls)), (2, 1, 3))
+
     async def test_qwen_archived_posts_are_only_loaded_by_explicit_url(self):
         archived = "https://qwenlm.github.io/blog/example-guard/"
         current = "https://qwen.ai/blog?id=example-guard"
@@ -334,7 +361,8 @@ results:
            <p>(In Millions of New Taiwan Dollars)</p><table><tr><th>Month</th>
            <th>Net Revenue</th><th>YoY Change</th></tr><tr><td>Feb.</td><td>20,103</td><td>9.7%</td></tr>
            <tr><td>Total</td><td>40,000</td><td>10.0%</td></tr></table>"""
-        rows, _ = await self.get("tsmc_ir")
+        rows, stats = await self.get("tsmc_ir")
+        self.assertEqual((stats["release_ok"], stats["revenue_table_ok"]), (1, 1))
         self.assertEqual(rows[0]["article_kind"], "article")
         self.assertEqual(rows[0]["article_date"], "2026-03-10")
         report, annual = [t["rows"][0] for t in rows[0]["tables"]]
@@ -346,6 +374,14 @@ results:
         self.assertIn("20,103 (In Millions", rows[0]["content"])
         self.assertEqual(rows[0]["attachments"][0]["url"], "https://pr.tsmc.com/report.pdf")
 
+    async def test_tsmc_unavailable_release_keeps_index_metadata_only(self):
+        address = "https://pr.tsmc.com/english/news/1234"
+        self.pages[economics.TSMC] = f'<a href="{address}">2026/03/10 TSMC February 2026 Revenue Report</a>'
+        self.pages[address] = 403
+        [row], stats = await self.get("tsmc_ir")
+        self.assertEqual((row["article_kind"], row["lead_reason"], row["content"]), ("lead", "http_403", ""))
+        self.assertEqual((stats["release_unavailable"], stats.get("revenue_table_requests", 0)), (1, 0))
+
     async def test_tsmc_table_without_release_text_is_dataset(self):
         address = "https://pr.tsmc.com/english/news/1234"
         self.pages[address] = """
@@ -355,6 +391,7 @@ results:
         self.pages[economics.IR + "/2026"] = 503
         rows, stats = await self.get("tsmc_ir", url=address)
         self.assertEqual(stats["dataset"], 1)
+        self.assertEqual((stats["release_unavailable"], stats["revenue_table_unavailable"]), (1, 1))
         self.assertEqual(rows[0]["article_kind"], "dataset")
         self.assertIn("NT$20.10 billion", rows[0]["content"])
         self.assertNotIn("Download PDF", rows[0]["content"])

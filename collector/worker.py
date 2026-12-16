@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from psycopg2 import DataError, IntegrityError
 from psycopg2.extras import Json
 
-from . import articles, boards, db, diagnostics, jobs, network, quality, registry
+from . import articles, boards, db, detail_cache, diagnostics, jobs, network, quality, registry
 from .transport import FetchError
 
 log = logging.getLogger(__name__)
@@ -79,6 +79,7 @@ def execute(run):
                     url=run["url"] or None,
                     board=board,
                     include_details=run["details"],
+                    **({"recent": run["recent"]} if run.get("recent") is not None else {}),
                 )
 
         try:
@@ -104,9 +105,11 @@ def finish(conn, run, raw, board, rows, stats):
         for i, row in enumerate(rows):
             cur.execute("SAVEPOINT item")
             try:
+                reuse = {k: row.pop(k) for k in ("reused_detail", "detail_checked_at") if k in row}
                 version, change = articles.store(cur, key, row)
                 channel = row.get("feed_channel") or ""
                 observed = {k: row[k] for k in ("feed_channel", "board_rank", "hot_value") if k in row}
+                observed.update(reuse)
                 if row.get("article_kind") == "lead":
                     # An index observation must not claim a previously stored body was revalidated.
                     observed = {
@@ -175,6 +178,7 @@ def once():
                         "SELECT network_override FROM content.source WHERE source=%s", (run["source"],)
                     )
                     policy = network.Policy(**cur.fetchone()["network_override"])
+                    run["recent"] = detail_cache.load(cur, run)
         if test:
             diagnostics.run_test(conn, test)
             return True

@@ -214,7 +214,7 @@ def _worldbank_links(soup):
     return list(urls.values())
 
 
-def extract(source: str, markup: str, url: str) -> dict:
+def extract(source: str, markup: str, url: str, *, index_title: str = "") -> dict:
     """Return metadata with an explicit lead reason if there is no usable public body."""
     soup = BeautifulSoup(markup, "lxml")
     meta, denied = _schema(soup)
@@ -231,10 +231,20 @@ def extract(source: str, markup: str, url: str) -> dict:
         access = str(meta.get("isAccessibleForFree", "")).strip().lower()
         if access not in ("true", "https://schema.org/true", "http://schema.org/true"):
             return dict(fields, article_kind="lead", lead_reason="unconfirmed_access")
+    titles = (fields.get("article_title", ""), index_title or "")
     if source == "unnews" and (soup.select_one(".live-blog, .liveblog, [data-live-blog]")
-            or re.match(r"(?i)^live(?: updates?| coverage)?\s*[:|–-]", fields.get("article_title", ""))):
+            or any(re.match(r"(?i)^(?:security council )?live(?: updates?| coverage)?\s*[:|–-]", t)
+                   for t in titles)):
         return dict(fields, article_kind="lead", lead_reason="live_page")
+    if source == "techcabal" and soup.select_one(".entry-content > #tc-newsletter-embed:only-child"):
+        return dict(fields, article_kind="lead", lead_reason="newsletter")
     strip_ads(soup)
+    if source == "guardian":
+        # The Guardian wraps entire Q&A sections in a figure, including ordinary paragraphs.
+        for block in soup.select('.article-body-commercial-selector > figure'
+                                 '[data-spacefinder-type="model.dotcomrendering.pageElements.QAndAExplainerBlockElement"]'):
+            block.name = "section"
+            block["data-hotday-qa"] = ""
     for node in soup.select(_NOISE):
         node.decompose()
     if source == "arxiv":
@@ -255,6 +265,11 @@ def extract(source: str, markup: str, url: str) -> dict:
     complete = size >= 200 and sum(len(p) >= 25 for p in parts) >= 3
     if source in PUBLISHERS:
         complete = size >= 500 and len(parts) >= 4 and sum(len(p) >= 45 for p in parts) >= 3
+    elif (source == "openai" and re.fullmatch(r"/index/joint-statement-[a-z0-9-]+/?", urlsplit(url).path)
+          and re.match(r"(?i)^joint statement\b", fields.get("article_title", ""))
+          and len(parts) == 1 and size >= 300 and parts[0].endswith(".") and not parts[0].endswith("...")):
+        fields["release_type"] = "short_statement"
+        complete = True
     elif source == "anthropic":
         path = urlsplit(url).path
         fields["release_type"] = "product" if path.startswith("/claude-") else path.split("/")[1]
@@ -266,6 +281,8 @@ def extract(source: str, markup: str, url: str) -> dict:
         # Official one-paragraph releases sometimes consist of a decision and its exhibits.
         complete = True
     if not complete:
+        if source == "yna" and any(re.match(r"(?i)^\(urgent\)\s", t) for t in titles):
+            return dict(fields, article_kind="lead", lead_reason="breaking_news")
         return dict(fields, article_kind="lead", lead_reason="missing_text")
     if source == "indianexpress":
         fields["access"] = "free"

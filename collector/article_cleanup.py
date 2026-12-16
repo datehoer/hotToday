@@ -5,6 +5,8 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup
 
+EDITORIAL_LEADS = frozenset({"live_page", "newsletter", "breaking_news"})
+
 # Match complete class names and known slot IDs. In particular, never match "ad"
 # as a substring of an editorial class such as "lead" or "headline".
 _AD_SLOTS = (
@@ -29,8 +31,11 @@ _LABEL = re.compile(
 def strip_ads(root):
     """Run only after checking publisher access and preview markers."""
     for slot in root.select(_AD_SLOTS):
-        if slot.parent is not None:
-            slot.decompose()
+        # Some publishers configure ad inventory on the document itself.
+        if slot.parent is None or slot.name in ("html", "body") or (slot.has_attr("data-ad-unit")
+                and (slot.name in ("main", "article") or slot.select_one("article#meldung .article-content"))):
+            continue
+        slot.decompose()
     for node in root.select("p, span, h2, h3, figcaption"):
         if node.parent is not None and _LABEL.fullmatch(node.get_text(" ", strip=True)):
             node.decompose()

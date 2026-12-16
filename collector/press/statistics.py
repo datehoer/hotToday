@@ -67,6 +67,9 @@ def fed_fields(soup, url):
         if re.fullmatch(r"/(?:newsevents/pressreleases|monetarypolicy|supervisionreg|orders)/"
                         r"(?:files/)?[A-Za-z0-9_-]+\.(?:pdf|xlsx?|csv)", path, re.IGNORECASE):
             kind = path.rsplit(".", 1)[1].lower()
+        elif section == "other" and re.fullmatch(
+                r"/data/sfos/files/senior-financial-officer-survey-20[0-9]{2}(?:0[1-9]|1[0-2])\.pdf", path):
+            kind = "pdf"
         elif section == "monetary" and path == f"/monetarypolicy/fomcprojtabl{day}.htm":
             kind = "html_table"
         elif section == "monetary" and path == "/newsevents/pressreleases/" + filename[:-4] + "1.htm":

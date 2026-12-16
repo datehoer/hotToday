@@ -3,6 +3,7 @@
 from collections import Counter
 from datetime import UTC, date, datetime
 
+from .article_cleanup import EDITORIAL_LEADS
 from .articles import publication
 
 # Editorial review thresholds in calendar days. Monthly series have observation
@@ -18,6 +19,7 @@ def describe(run, rows, board, errors):
     source = run["source"]
     kinds = Counter(r.get("article_kind", "article") for r in rows)
     summaries = sum(bool((r.get("summary") or "").strip()) for r in rows if r.get("article_kind") == "lead")
+    editorial = sum(r.get("lead_reason") in EDITORIAL_LEADS for r in rows)
     restricted = sum(r.get("lead_reason") == "restricted" for r in rows)
     content = next((k for k in ("article", "dataset", "abstract") if kinds[k]), None)
     if not content:
@@ -38,7 +40,7 @@ def describe(run, rows, board, errors):
             or (index == "failed" and not detail_errors)):
         detail = "not_requested"
     elif content in ("article", "dataset", "abstract"):
-        detail = "partial" if detail_errors or kinds["lead"] > restricted else "ok"
+        detail = "partial" if detail_errors or kinds["lead"] > restricted + editorial else "ok"
     elif detail_errors:
         detail = "failed"
     elif restricted:
@@ -53,7 +55,7 @@ def describe(run, rows, board, errors):
     latest = max(days, default=None)
     return {
         "index": index, "detail": detail, "content": content,
-        "summaries": summaries, "restricted": restricted, "issues": len(issues),
+        "editorial_leads": editorial, "summaries": summaries, "restricted": restricted, "issues": len(issues),
         "latest_publication": latest.isoformat() if latest else None,
         "review_days": REVIEW_DAYS.get(source),
     }
