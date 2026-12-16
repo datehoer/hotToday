@@ -158,6 +158,7 @@ def present(v, full=True, tables=True):
             "event_key",
             "content_status",
             "summary",
+            "metadata_source",
             "lead_reason",
             "archived",
             "period",

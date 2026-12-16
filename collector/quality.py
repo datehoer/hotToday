@@ -36,7 +36,8 @@ def describe(run, rows, board, errors):
     detail_errors = [e for e in issues if e.get("stage") in (
         "detail", "detail_parse", "parse", "attachment", "attachment_parse", "dataset", "store")]
     rss_only = source == "ars_ai" and rows and all(r.get("lead_reason") == "rss_only" for r in rows)
-    if (not run["details"] or rss_only or source == "cna"
+    metadata_only = rows and all(r.get("lead_reason") == "metadata_only" for r in rows)
+    if (not run["details"] or rss_only or metadata_only or source == "cna"
             or (index == "failed" and not detail_errors)):
         detail = "not_requested"
     elif content in ("article", "dataset", "abstract"):

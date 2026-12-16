@@ -6,7 +6,7 @@ from lxml import etree
 
 from collector import news_reader, transport
 
-from . import articles, datasets
+from . import articles, datasets, nature_metadata
 from .sources import SITES, SOURCES, accepts, disabled_reason, endpoints
 
 __all__ = ["SOURCES", "accepts", "collect"]
@@ -179,6 +179,8 @@ async def collect(source: str, *, limit: int = 25, url: str | None = None,
         run.error("config", "authorization_required", url or "")
     elif limit > 0:
         await _DATASETS.get(source, _articles)(run, url)
+        if source in nature_metadata.TYPES and not url and include_details:
+            await nature_metadata.supplement(run)
         if not run.rows and not run.errors:
             run.error("index", "empty_result", url or endpoints(source)[0])
     return run.rows, {**run.stats, "errors": run.errors}
