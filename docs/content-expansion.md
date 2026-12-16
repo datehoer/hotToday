@@ -90,3 +90,11 @@ Nature 研究论文继续使用出版 DOI 和原始摘要。目录任务首先�
 - bioRxiv、medRxiv 查询正式 DOI 与预印本的对应关系，核对最新版本及 PDF。Crossref 查询 is-preprint-of，含 Research Square，关联至 Europe PMC 的公开 XML。OpenAlex 仅对允许的机构库地址验证 PDF。OpenAIRE 提供候选链接。一般网页、机构新闻、无许可或不明确的稿件不能作为正文。
 - 公开渠道自动采用范围为 CC BY 4.0。正文的来源、题名、编号、版本、许可分别见 fulltext_source、fulltext_title、fulltext_id、fulltext_version、fulltext_license_url。license_scope 指向适用版本，不得把预印本授权写到期刊版。机构介绍只提供 related_reading 链接。version_note 可记录经核对的版本差异。
 - 正式版对应 publishedVersion，作者接收稿对应 acceptedVersion，原始投稿稿对应 submittedVersion。文章 API 支持 content_status=complete、accepted_manuscript、preprint 分开查询。查询摘要或目录时不用下载全文。content.nature_review 保存各 DOI 的下次检查日期、最近任务及渠道结果，任务统计 public_lookup 保留各站状态和候选。旧快照保持不变。
+
+### Europe PMC 网络与重试
+
+仅 Europe PMC 的检索和全文 XML 使用这一策略。优先由 curl_cffi 直连，超时 35 秒。遇到网络超时、临时 DNS 错误、408、500、502、503、504 或缺少有效结果列表的响应时，等待 3–5 秒后用 aiohttp 经已有代理对同一地址再试一次，超时 30 秒。代理未配置时不切换。每次请求保留 TLS 和目标地址检查。429 不切换代理，遵守 Retry-After，未给出时同一 worker 进程暂停该渠道 60 秒。503 等返回的 Retry-After 超过 10 秒时直接推迟。拒绝访问、验证页及证书错误不重试。
+
+公开版本任务中，Europe PMC 发现查询、PMID 补查和 XML 合计最多 105 秒。单渠道失败不会清空其他来源的结果。未取得正式全文时，若该渠道连续出现临时错误，按 30 分钟、2 小时、6 小时提前重查，之后回到原有部分失败检查周期。服务器要求更长等待时优先遵守。成功后重置失败次数。常规 RSS 更新不覆盖补采日期。
+
+查看 content.collection_run.stats 的 network.attempts，按 host 为 www.ebi.ac.uk 筛选，再按 client、route 汇总 status、reason 和 ms。network.retry_reasons 记录重试原因，public_lookup.checks 区分发现查询和 PMID 回退，content.nature_review.evidence 保存该 DOI 的连续失败次数。

@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from psycopg2.extras import Json
 
-from . import db, jobs, nature
+from . import db, europe_pmc, jobs, nature
 
 
 DAYS = (3, 7, 14, 30, 90, 180, 365)
@@ -18,6 +18,25 @@ def next_review(published, now):
         day = published + timedelta(days=days)
         if day > now.date():
             return datetime.combine(day, datetime.min.time(), UTC)
+
+
+def retry_europe(cur, doi, evidence, now, due):
+    # A successful PMID lookup does not complete a failed preprint search.
+    checks = evidence.get("checks", {})
+    failures = {checks.get("Europe PMC"), checks.get("Europe PMC discovery")}
+    if not failures.intersection(europe_pmc.TRANSIENT | {"http_429", "epmc_cooldown"}):
+        return due
+    cur.execute("SELECT evidence FROM content.nature_review WHERE doi=%s", (doi,))
+    last = cur.fetchone()
+    count = last["evidence"].get("epmc_failures", 0) if last else 0
+    evidence["epmc_failures"] = min(count + 1, 4)
+    delays = (30, 120, 360)
+    if count < len(delays):
+        retry = now + timedelta(minutes=delays[count])
+        due = min(due, retry) if due else retry
+    if due and evidence.get("epmc_retry_after"):
+        due = max(due, now + timedelta(seconds=evidence["epmc_retry_after"]))
+    return due
 
 
 def record(cur, run, row, stats):
@@ -44,6 +63,7 @@ def record(cur, run, row, stats):
             due = now + timedelta(hours=6)
         elif due and any(v not in ("checked", "verified") for v in checks.values()):
             due = min(due, now + timedelta(days=1))
+        due = retry_europe(cur, doi, evidence, now, due)
     cur.execute("""INSERT INTO content.nature_review AS old
         (doi,url,published,next_check,checked_at,last_run,status,evidence)
         VALUES (%s,%s,%s,%s,%s,%s,%s,%s)

@@ -10,10 +10,10 @@ from bs4 import BeautifulSoup
 from lxml import etree
 from yarl import URL
 
-from . import nature, network, transport
+from . import europe_pmc, nature, network, transport
 
 BY = nature.LICENSES["cc-by"]
-EP = "https://www.ebi.ac.uk/europepmc/webservices/rest/"
+EP = europe_pmc.BASE
 PACER = transport.RequestPacer(3.2, shared=True)
 VERSIONS = {"publishedVersion": "complete", "acceptedVersion": "accepted_manuscript",
             "submittedVersion": "preprint"}
@@ -42,6 +42,8 @@ def addressed(base, **params):
 
 
 async def fetch(url, *, pdf=False, timeout=18):
+    if url.startswith(EP) and not pdf:
+        return await europe_pmc.fetch(url)
     with network.board_policy(network.Policy(client="curl_cffi" if pdf else "aiohttp",
                                              route="direct", retries=0)):
         return await transport.fetch(url, allowed=lambda target: target == url, retries=0,
@@ -225,15 +227,17 @@ async def europe(row, audit, work):
         terms = [f'DOI:"{doi}"']
     url = addressed(EP + "search", query=" OR ".join(terms), resultType="core", format="json", pageSize=12)
     try:
-        data = json.loads((await fetch(url, timeout=25)).text)
+        data = json.loads((await fetch(url)).text)
     except transport.FetchError as exc:
+        if exc.reason not in europe_pmc.TRANSIENT or exc.retry_after:
+            raise
         pmid = (work.get("ids") or {}).get("pmid") or ""
         if not re.fullmatch(r"https://pubmed\.ncbi\.nlm\.nih\.gov/[0-9]+/?", pmid):
             raise
         audit["checks"]["Europe PMC discovery"] = exc.reason
         term = "EXT_ID:" + pmid.rstrip("/").split("/")[-1] + " AND SRC:MED"
         url = addressed(EP + "search", query=term, format="json", pageSize=8)
-        data = json.loads((await fetch(url, timeout=22)).text)
+        data = json.loads((await fetch(url)).text)
     rows = data["resultList"]["result"]
     for rec in rows:
         if rec.get("doi") == doi and rec.get("source") == "MED":
@@ -242,7 +246,7 @@ async def europe(row, audit, work):
                 return
             acc = rec.get("pmcid") or ""
             if re.fullmatch(r"PMC[0-9]+", acc) and rec.get("isOpenAccess") == "Y":
-                raw = (await fetch(EP + acc + "/fullTextXML", timeout=36)).body
+                raw = (await fetch(EP + acc + "/fullTextXML")).body
                 if copy := jats(raw, row, acc, doi):
                     return copy
     for rec in rows:
@@ -255,7 +259,7 @@ async def europe(row, audit, work):
                 audit["candidates"].append("https://doi.org/" + key)
             continue
         if rec.get("isOpenAccess") == "Y":
-            raw = (await fetch(EP + acc + "/fullTextXML", timeout=36)).body
+            raw = (await fetch(EP + acc + "/fullTextXML")).body
             if copy := jats(raw, row, acc, key):
                 return copy
 
@@ -315,6 +319,8 @@ async def discover(row, work, audit, previous=None):
             audit["checks"][label] = "verified" if found else "checked"
             return found
         except Exception as error:  # Isolate each provider. Never log untrusted URLs or document content.
+            if label == "Europe PMC" and isinstance(error, transport.FetchError) and error.retry_after:
+                audit["epmc_retry_after"] = min(error.retry_after, 10**10)
             audit["checks"][label] = getattr(error, "reason", type(error).__name__)
 
     async def related():
@@ -322,7 +328,12 @@ async def discover(row, work, audit, previous=None):
         for server in ("biorxiv", "medrxiv"):
             if item := await attempt(server, rxiv, server):
                 return item
-        return await attempt("Europe PMC", europe, work)
+        # Bound the whole chain (discovery, PMID fallback and XML), not just each attempt.
+        try:
+            async with asyncio.timeout(105):
+                return await attempt("Europe PMC", europe, work)
+        except TimeoutError:
+            audit["checks"]["Europe PMC"] = "timeout"
 
     results = await asyncio.gather(attempt("PMC", pmc), attempt("OpenAlex", repositories, work),
                                    attempt("arXiv", arxiv, previous), related(), attempt("OpenAIRE", openaire))

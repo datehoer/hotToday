@@ -9,13 +9,13 @@ from urllib.parse import urlencode
 from lxml import etree
 from yarl import URL
 
-from collector import network, transport
+from collector import europe_pmc, network, transport
 from collector.article_cleanup import feed_summary
 
 from .sources import accepts
 
 TYPES = {"nature_news": "News", "nature_research": "Journal Article"}
-API = "https://www.ebi.ac.uk/europepmc/webservices/rest/search"
+API = europe_pmc.BASE + "search"
 
 
 def endpoint(source):
@@ -140,7 +140,7 @@ async def supplement(run):
         return
     api = PUBMED if missing else API
     try:
-        async with asyncio.timeout(min(45, remaining)):
+        async with asyncio.timeout(min(45 if missing else 76, remaining)):
             if missing:
                 summaries = await _summaries(missing)
                 for url, summary in summaries.items():
@@ -150,9 +150,7 @@ async def supplement(run):
                     run.error("metadata", "no_matching_metadata", PUBMED)
                 return
             endpoint_url = endpoint(run.source)
-            page = await transport.fetch(endpoint_url, allowed=lambda u: u == endpoint_url,
-                                         stage="metadata", retries=0, timeout=42,
-                                         types={"application/json"}, max_bytes=4194304)
+            page = await europe_pmc.fetch(endpoint_url, stage="metadata", max_bytes=4194304)
         data = json.loads(page.text)
         records = data["resultList"]["result"]
         if not isinstance(records, list):

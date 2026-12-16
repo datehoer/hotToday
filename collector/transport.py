@@ -285,7 +285,8 @@ def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls
         CurlOpt.MAXFILESIZE: max_bytes,
         CurlOpt.CONNECTTIMEOUT_MS: int(1000 * min(timeout, CONNECT_TIMEOUT)),
         CurlOpt.LOW_SPEED_LIMIT: 1,
-        CurlOpt.LOW_SPEED_TIME: min(timeout, READ_TIMEOUT),
+        # Slow Europe PMC queries may spend the entire direct budget waiting for the first byte.
+        CurlOpt.LOW_SPEED_TIME: timeout if host == "www.ebi.ac.uk" else min(timeout, READ_TIMEOUT),
     }
     body = bytearray()
     overflow = False
