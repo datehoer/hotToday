@@ -119,4 +119,15 @@ CREATE TABLE IF NOT EXISTS content.snapshot_item (
     PRIMARY KEY (snapshot_id,ordinal), UNIQUE (snapshot_id,version_id)
 );
 ALTER TABLE content.snapshot_item ADD COLUMN IF NOT EXISTS observed jsonb NOT NULL DEFAULT '{}';
+-- Publisher PDF cache. Deliberately outside article, job and snapshot projections.
+CREATE TABLE IF NOT EXISTS content.nature_pdf (
+    doi text PRIMARY KEY, title text NOT NULL, pdf_url text NOT NULL,
+    license_url text NOT NULL CHECK (license_url IN
+       ('https://creativecommons.org/licenses/by/4.0','https://creativecommons.org/licenses/by-nc-nd/4.0')),
+    pdf_sha256 text NOT NULL CHECK (pdf_sha256 ~ '^[a-f0-9]{64}$'),
+    pdf_parser text NOT NULL, pdf_pages integer NOT NULL CHECK (pdf_pages BETWEEN 2 AND 128),
+    content text NOT NULL CHECK (length(content) >= 5000),
+    fetched_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+REVOKE ALL ON content.nature_pdf FROM PUBLIC;
 COMMIT;

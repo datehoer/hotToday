@@ -206,6 +206,49 @@ class Database(unittest.TestCase):
     def submit(self, **kw):
         return self.call("POST", "/collections", 202, **{"sources": ["demo"], **kw})
 
+    def test_nature_backfill_separates_nc_body_and_reuses_pdf(self):
+        from collector import nature, nature_backfill
+
+        key = nature.SOURCE
+        self.catalog[key] = dict(self.catalog["demo"], name=key, source=key)
+        registry.providers()[key] = SimpleNamespace(accepts=lambda k, u: True)
+        url = "https://www.nature.com/articles/s41586-026-12345-x"
+        doi, title = "10.1038/s41586-026-12345-x", "Example title"
+        with db.transaction() as cur:
+            db.sync_sources(cur, self.catalog)
+            articles.store(cur, key, dict(hot_url=url, hot_label=title, doi=doi, summary="Public",
+                                          article_kind="lead", content=""))
+            rows = nature_backfill.plan(cur)
+            self.assertEqual(len(rows), 1)
+            nature_backfill.enqueue(cur, rows)
+            self.assertEqual(nature_backfill.plan(cur), [])
+        pdf = dict(content="private-body " * 500, pdf_pages=2, pdf_parser="pypdfium2", pdf_sha256="a"*64)
+        work = {"doi": "https://doi.org/" + doi, "open_access": {"is_oa": True}}
+        with (patch.object(nature, "locations", return_value={work["doi"]: work}),
+              patch.object(nature, "metadata", return_value={"message": {}}),
+              patch.object(nature, "permission", return_value="cc-by-nc-nd"),
+              patch.object(nature, "download", return_value=pdf) as download):
+            self.assertTrue(worker.once())
+            with db.transaction() as cur:
+                self.assertEqual(nature_backfill.plan(cur), [])
+                nature_backfill.enqueue(cur, nature_backfill.plan(cur, recheck=True))
+            self.assertTrue(worker.once())
+            download.assert_awaited_once()
+        with db.transaction() as cur:
+            cur.execute("SELECT content FROM content.nature_pdf WHERE doi=%s", (doi,))
+            self.assertEqual(cur.fetchone()["content"], pdf["content"])
+            cur.execute("""SELECT v.payload,ri.observed,r.stats FROM content.article_version v
+                JOIN content.run_item ri ON v.id=ri.version_id
+                JOIN content.collection_run r ON ri.run_id=r.id ORDER BY r.id""")
+            outputs = cur.fetchall()
+            self.assertEqual(len(outputs), 2)
+            self.assertNotIn("private-body", json.dumps(outputs))
+            self.assertEqual(outputs[1]["stats"]["pdf_cached"], 1)
+            self.assertEqual(outputs[1]["stats"]["unchanged"], 1)
+        item, = self.call("GET", "/articles?sources=nature_research&include=content")["items"]
+        self.assertEqual((item["fulltext_status"], item["content"], item["summary"]),
+                         ("noncommercial_only", "", "Public"))
+
     def test_network_permissions_persistence_and_override_at_execution(self):
         from collector import network
 

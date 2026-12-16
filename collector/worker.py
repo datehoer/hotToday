@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from psycopg2 import DataError, IntegrityError
 from psycopg2.extras import Json
 
-from . import articles, boards, db, detail_cache, diagnostics, jobs, network, quality, registry
+from . import articles, boards, db, detail_cache, diagnostics, jobs, nature, network, quality, registry
 from .transport import FetchError
 
 log = logging.getLogger(__name__)
@@ -72,7 +72,9 @@ def execute(run):
             raise ValueError("route rejected")
 
         async def load():
-            async with asyncio.timeout(int(os.getenv("HOTDAY_SOURCE_TIMEOUT", "240"))):
+            async with asyncio.timeout(int(os.getenv("HOTDAY_SOURCE_TIMEOUT", "240"))) as timer:
+                if key == nature.SOURCE and run["details"]:
+                    return await nature.collect(site, run, timer.when())
                 return await site.collect(
                     key,
                     limit=run["item_limit"],
@@ -106,6 +108,8 @@ def finish(conn, run, raw, board, rows, stats):
             cur.execute("SAVEPOINT item")
             try:
                 reuse = {k: row.pop(k) for k in ("reused_detail", "detail_checked_at") if k in row}
+                if key == nature.SOURCE and (pdf := run.get("nature_pdfs", {}).get(row.get("doi"))):
+                    nature.save(cur, row, pdf)
                 version, change = articles.store(cur, key, row)
                 channel = row.get("feed_channel") or ""
                 observed = {k: row[k] for k in ("feed_channel", "board_rank", "hot_value") if k in row}

@@ -18,6 +18,7 @@ class _Run:
         self.limit = limit
         self.details = details
         self.recent = None
+        self.research_pdf = False
         self.reader = news_reader.NewsReader(source)
         self.rows = []
         self.errors = []
@@ -128,6 +129,8 @@ async def _articles(run, url):
         elif target not in selected and not row.get("content"):
             row["lead_reason"] = "deferred"
             run.stats["deferred"] += 1
+        elif run.research_pdf and not url:
+            row["lead_reason"] = "metadata_only"
         elif run.details and source != "cna" and not blocked and not row.get("content"):
             response = await run.fetch(target, stage="detail", allowed=lambda u: accepts(source, u),
                                        max_bytes=4 * 1024 * 1024)
@@ -169,9 +172,10 @@ _DATASETS = {"hkexnews": datasets.hkexnews, "bcb": datasets.bcb,
 
 
 async def collect(source: str, *, limit: int = 25, url: str | None = None,
-                  board: list[dict] | None = None, include_details: bool = True, recent=None
+                  board: list[dict] | None = None, include_details: bool = True, recent=None, research_pdf=False
                   ) -> tuple[list[dict], dict]:
     run = _Run(source, 1 if url is not None else limit, include_details)
+    run.research_pdf = research_pdf and source == "nature_research"
     run.recent = recent if include_details and not url else None
     if source not in SOURCES or (url is not None and not accepts(source, url)):
         run.error("route", "route_rejected", url or "")

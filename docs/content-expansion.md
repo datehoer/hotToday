@@ -60,3 +60,23 @@ uv run --python 3.12 --with bs4 --with lxml --with aiohttp --with pypdf==7.4.0 \
 | 欧洲航天局 | 旧入口 301 跳转至[媒体通告](https://www.esa.int/news-media/media/media-advisories)。改用页面标明的公开列表接口获取 20 条记录，限定本域的通告路径。保留旧新闻稿地址的单条解析能力。新版通告单独标记 `media_advisory`，包括媒体活动邀请，不等同于科研成果发布。 |
 
 Science 的订阅返回 10 条，详情返回验证页。Nature 订阅中有 44 个链接符合新闻路径，详情跳转到身份认证站点。METI 返回 403，MAS 返回 HTTP 200 的维护页面。这四家均未验证新的公开正文。
+
+### Nature Research 官方 PDF 与历史补采
+
+`nature_research` 的详情任务按 DOI 查 OpenAlex，再用 Crossref 核对开放论文的正式出版版本、标题、许可生效时间和官方 PDF 地址。只访问按 DOI 构造的 Nature 官方地址，直连使用 curl_cffi。每篇使用独立的匿名会话。仅取目录、网络诊断和 Nature News 不触发 PDF 下载。
+
+仅接收 CC BY 4.0 与 CC BY-NC-ND 4.0，且 PDF 首页标识和文内许可须一致。文件上限 64 MiB，页数限制为 2–128。pypdf 失败或结果不合格时用独立进程运行 pypdfium2，任一页没有文本就不标为完整。保留分页文本、原始链接、作者、许可、文件哈希、页数及解析器名称，未保存 PDF 二进制。文本提取不保留原版排版、图像和交互对象。
+
+- `complete` 表示 CC BY 正文可从文章接口读取。引用时请保留作者、来源和许可，标明修改。
+- `noncommercial_only` 表示 CC BY-NC-ND 文本仅作非商业查阅。数据库缓存 `content.nature_pdf` 不接入文章、任务结果和快照接口。不得把该表作为内容生产或向量索引的数据源。
+- 其他状态保留标题和已有摘要。元数据异常、超时与解析失败可重试。每次详情任务均重新核验开放状态，确认许可后可复用 30 天内同一篇、同一标题和许可的解析结果。
+
+先应用 `etl/content.sql` 并更新 worker 镜像。在 worker 环境执行以下命令。第一条预览，第二条将历史记录提交到现有低优先级队列，第三条可以再次检查以前没有开放许可的论文。
+
+```sh
+python -m collector.nature_backfill
+python -m collector.nature_backfill --apply --limit 25
+python -m collector.nature_backfill --recheck --limit 25
+```
+
+用输出中的 `after` 作为下一页的 `--after` 值。预览默认不写数据库。已排队或执行中的同一链接会跳过。每篇任务的 `stats.fulltext`、`pdf_downloaded`、`pdf_cached` 可用于核对结果。旧版本和已有快照保持不变。

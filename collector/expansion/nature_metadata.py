@@ -129,7 +129,7 @@ async def supplement(run):
                and not row.get("summary") and run.source == "nature_research"}
     if run.rows and not missing:
         return
-    if not any(e["reason"] in {"challenge", "http_403", "access_denied", "identity_redirect",
+    if not (missing and run.research_pdf) and not any(e["reason"] in {"challenge", "http_403", "access_denied", "identity_redirect",
                                "login_required", "restricted", "unavailable", "timeout", "network"}
                for e in run.errors):
         return

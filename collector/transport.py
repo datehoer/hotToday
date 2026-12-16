@@ -259,7 +259,7 @@ def _read_bls_index(url, addresses, types, max_bytes, timeout, proxy=None, heade
     return _read_curl(url, addresses, BLS_TYPES.intersection(types), max_bytes, timeout, validators, proxy)
 
 
-def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls_series=None):
+def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls_series=None, guest=None):
     from curl_cffi import CurlOpt, requests
     from curl_cffi.curl import CURL_WRITEFUNC_ERROR
 
@@ -306,6 +306,8 @@ def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls
         session = (activity.session.borrow(requests.Session, host, addresses, opts) if reuse
                    else requests.Session(trust_env=False, curl_options=opts))
         with session as client:
+            if guest:
+                client.cookies.update(guest[1])
             post = _bls_post(url, bls_series)
             send = client.post if post else client.get
             response = send(
@@ -321,6 +323,8 @@ def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls
             )
             if overflow:
                 raise FetchError("too_large", url)
+            if guest:
+                guest[1].update(client.cookies)
             peers = {ipaddress.ip_address("127.0.0.1")} if proxy else ips
             if not response.primary_ip or ipaddress.ip_address(response.primary_ip) not in peers:
                 raise FetchError("unexpected_peer", url)
@@ -339,12 +343,14 @@ def _read_curl(url, addresses, types, max_bytes, timeout, headers, proxy, *, bls
         and url not in BLS_INDEXES
         and bls_series is None
     ):
-        return _redirect(url, response.headers["location"], status)
+        return _redirect(url, response.headers["location"], status, guest[0] if guest else None)
     if status != 200:
         raise _http_error(url, status, response.headers, empty=not body, prefix=body[:8192])
     mime = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if mime not in types:
         raise FetchError("content_type", url, status)
+    if mime == "application/pdf":
+        return Response(bytes(body), "", url, status, {k.lower(): v for k, v in response.headers.items()})
     try:
         text = body.decode(getattr(response, "charset", None) or "utf-8-sig", errors="replace")
     except (LookupError, UnicodeError):
@@ -402,7 +408,7 @@ async def _read(url, headers, types, max_bytes, timeout, guest=None, *, bls_seri
             if engine == "curl_cffi":
                 return await asyncio.to_thread(
                     _read_curl, url, addresses, types, max_bytes, timeout, headers, proxy,
-                    bls_series=bls_series,
+                    bls_series=bls_series, **({"guest": guest} if guest else {}),
                 )
             return await _read_aio(url, host, addresses, types, max_bytes, timeout, headers, proxy,
                                    guest, bls_series=bls_series)
@@ -539,7 +545,9 @@ async def _attempt(url, *, allowed, max_bytes, timeout, types, headers, before_r
     headers = {"User-Agent": "HotDay-Agent/1.0", **(headers or {})}
     entry = url
     guest = guest_jar is not None
-    if guest and not (url.startswith("https://www.nature.com/articles/") and _options(url)[0] == "aiohttp"):
+    pdf = (stage == "nature_pdf" and _options(url) == ("curl_cffi", "direct")
+           and re.fullmatch(r"https://www\.nature\.com/articles/s41586-[0-9]{3}-[0-9]{5}-[a-z0-9]\.pdf", url))
+    if guest and not (url.startswith("https://www.nature.com/articles/") and (_options(url)[0] == "aiohttp" or pdf)):
         raise FetchError("route_rejected", url)
     try:
         # Publisher pacing counts against the collection deadline, not the HTTP timeout.
