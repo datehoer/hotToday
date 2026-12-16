@@ -36,6 +36,17 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
                 if isinstance(results, Exception):
                     raise results
                 text = json.dumps({"resultList": {"result": results}})
+            elif url.startswith(metadata.PUBMED + "esearch.fcgi?"):
+                self.assertIn("s41586-026-12345-x", url)
+                self.assertFalse(allowed(url + "&other=1"))
+                if isinstance(results, Exception):
+                    raise results
+                ids = ["42"] if results is not None else ["invalid&target=other"]
+                text = json.dumps({"esearchresult": {"idlist": ids}})
+            elif url.startswith(metadata.PUBMED + "efetch.fcgi?"):
+                self.assertIn("id=42", url)
+                self.assertFalse(allowed(url + "&other=1"))
+                text = results
             elif url == index and xml:
                 text = xml
             else:
@@ -67,11 +78,20 @@ class MetadataTests(unittest.IsolatedAsyncioTestCase):
     async def test_match_by_identifier_only_keep_feed_order_and_refusal(self):
         url = "https://www.nature.com/articles/s41586-026-12345-x"
         xml = f"<rss><channel><item><link>{url}</link><title>Original</title></item></channel></rss>"
-        other = dict(PAPER, doi="10.1038/s41586-026-12345-b", abstractText="Different paper")
-        [row], stats, calls = await self.sample("nature_research", [other, PAPER], xml=xml)
-        self.assertEqual((len(calls), row["summary"], stats["metadata_summaries"]), (3, "Public abstract.", 1))
+        paper = """<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>42</PMID>
+                 <Article><Journal><Title>Nature</Title></Journal>
+                 <Abstract><AbstractText>Public <i>abstract</i>.</AbstractText></Abstract>
+                 <PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
+                 </Article></MedlineCitation><PubmedData><ArticleIdList>
+                 <ArticleId IdType="doi">10.1038/s41586-026-12345-x</ArticleId>
+                 </ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>"""
+        [row], stats, calls = await self.sample("nature_research", paper, xml=xml)
+        self.assertEqual((len(calls), row["summary"], stats["metadata_summaries"]), (4, "Public abstract.", 1))
+        self.assertEqual(row["metadata_source"], "PubMed")
         self.assertEqual((row["lead_reason"], row["hot_label"], row["content"]), ("challenge", "Original", ""))
-        for data in ([other], transport.FetchError("timeout"), None):
+        for data in (paper.replace("12345-x", "12345-b"), paper.replace("Nature", "Other"),
+                     paper.replace("42", "41"), paper.replace("Journal Article", "Retracted Publication"),
+                     "<!ENTITY", "<bad", transport.FetchError("timeout"), None):
             [row], _, _ = await self.sample("nature_research", data, xml=xml)
             self.assertNotIn("summary", row)
             self.assertEqual(row["hot_url"], url)

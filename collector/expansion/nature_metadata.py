@@ -6,6 +6,7 @@ import re
 from datetime import date
 from urllib.parse import urlencode
 
+from lxml import etree
 from yarl import URL
 
 from collector import network, transport
@@ -66,8 +67,59 @@ def _lead(source, record):
     return row
 
 
+PUBMED = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
+
+
+async def _pubmed_request(name, **params):
+    query = urlencode(dict(db="pubmed", **params))
+    url = str(URL(PUBMED + name + ".fcgi?" + query))
+    return await transport.fetch(url, allowed=lambda u: u == url, stage="metadata",
+                                 retries=0, timeout=15, max_bytes=4194304)
+
+
+async def _summaries(missing):
+    # Only derive DOI search terms from validated article paths, never raw feed text.
+    identifiers = {}
+    for url, row in missing.items():
+        if not accepts("nature_research", url):
+            continue
+        doi = "10.1038/" + url.rstrip("/").split("/")[-1]
+        if row.get("doi", doi) == doi:
+            identifiers[doi] = url
+    if not identifiers:
+        return {}
+    term = " OR ".join(f'"{doi}"[doi]' for doi in identifiers)
+    search = await _pubmed_request("esearch", term=term, retmode="json", retmax=len(identifiers))
+    ids = json.loads(search.text)["esearchresult"]["idlist"]
+    if not isinstance(ids, list) or len(ids) > 25 or not all(
+            isinstance(i, str) and re.fullmatch(r"[0-9]{1,12}", i) for i in ids):
+        raise ValueError
+    if not ids:
+        return {}
+    await asyncio.sleep(0.5)
+    result = await _pubmed_request("efetch", id=",".join(ids), retmode="xml")
+    if b"<!ENTITY" in result.body:
+        raise ValueError
+    root = etree.fromstring(result.body, etree.XMLParser(resolve_entities=False, load_dtd=False, no_network=True))
+    summaries = {}
+    for record in root.findall("PubmedArticle"):
+        article = record.find("MedlineCitation/Article")
+        doi = record.findtext('PubmedData/ArticleIdList/ArticleId[@IdType="doi"]')
+        if (article is None or doi not in identifiers or article.findtext("Journal/Title") != "Nature"
+                or record.findtext("MedlineCitation/PMID") not in ids):
+            continue
+        genres = [item.text or "" for item in article.findall("PublicationTypeList/PublicationType")]
+        if "Journal Article" not in genres or any(re.search("erratum|retract|correction|withdrawn", g, re.I)
+                                                 for g in genres):
+            continue
+        paragraphs = ["".join(p.itertext()) for p in article.findall("Abstract/AbstractText")]
+        if summary := feed_summary(" ".join(paragraphs)):
+            summaries[identifiers[doi]] = summary
+    return summaries
+
+
 async def supplement(run):
-    """One fixed, public metadata query. Never follow a link returned by the API."""
+    """Public bibliographic metadata only. Never follow links returned by the API."""
     activity = network.current()
     if activity and activity.probe:
         return
@@ -86,9 +138,18 @@ async def supplement(run):
     if remaining < 1:
         run.stats["metadata_skipped_deadline"] += 1
         return
-    endpoint_url = endpoint(run.source)
+    api = PUBMED if missing else API
     try:
         async with asyncio.timeout(min(45, remaining)):
+            if missing:
+                summaries = await _summaries(missing)
+                for url, summary in summaries.items():
+                    missing[url].update(summary=summary, metadata_source="PubMed")
+                    run.stats["metadata_summaries"] += 1
+                if not summaries:
+                    run.error("metadata", "no_matching_metadata", PUBMED)
+                return
+            endpoint_url = endpoint(run.source)
             page = await transport.fetch(endpoint_url, allowed=lambda u: u == endpoint_url,
                                          stage="metadata", retries=0, timeout=42,
                                          types={"application/json"}, max_bytes=4194304)
@@ -97,13 +158,13 @@ async def supplement(run):
         if not isinstance(records, list):
             raise ValueError
     except transport.FetchError as exc:
-        run.error("metadata", exc.reason, API, exc.status)
+        run.error("metadata", exc.reason, api, exc.status)
         return
     except TimeoutError:
-        run.error("metadata", "timeout", API)
+        run.error("metadata", "timeout", api)
         return
-    except (TypeError, KeyError, ValueError, RecursionError):
-        run.error("metadata", "invalid_metadata", API)
+    except (TypeError, KeyError, ValueError, RecursionError, etree.XMLSyntaxError):
+        run.error("metadata", "invalid_metadata", api)
         return
     found = {}
     for entry in records:
@@ -112,13 +173,6 @@ async def supplement(run):
     if not found:
         run.error("metadata", "no_matching_metadata", API)
         return
-    if run.rows:
-        for url, row in missing.items():
-            extra = found.get(url)
-            if extra and extra.get("summary") and row.get("doi", extra["doi"]) == extra["doi"]:
-                row.update(summary=extra["summary"], metadata_source="Europe PMC")
-                run.stats["metadata_summaries"] += 1
-    else:
-        for row in list(found.values())[:run.limit]:
-            run.add(row)
-            run.stats["metadata_leads"] += 1
+    for row in list(found.values())[:run.limit]:
+        run.add(row)
+        run.stats["metadata_leads"] += 1
