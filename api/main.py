@@ -184,7 +184,7 @@ def find(
     source_type: str | None = None,
     since: AwareDatetime | date | None = None,
     until: AwareDatetime | date | None = None,
-    content_status: Literal["complete", "abstract", "dataset", "lead"] | None = None,
+    content_status: Literal["complete", "abstract", "dataset", "lead", "preprint", "accepted_manuscript"] | None = None,
     include: Literal["metadata", "content"] = "metadata",
     limit: int = Query(50, ge=1, le=250),
     offset: int = Query(0, ge=0),

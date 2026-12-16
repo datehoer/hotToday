@@ -72,6 +72,8 @@ def store(cur, source, row):
         "dataset": "dataset",
         "lead": "lead",
     }[kind]
+    if source == "nature_research" and row.get("fulltext_status") in ("preprint", "accepted_manuscript"):
+        row["content_status"] = row["fulltext_status"]
     row["published_precision"] = "instant" if stamp else "day" if day else "unknown"
     row.pop("fetched_at", None)
     # Only content or attribution changes create a revision, not ranking changes.
@@ -96,7 +98,8 @@ def store(cur, source, row):
     last = cur.fetchone()
     if last and last["digest"] == digest:
         return last["id"], "unchanged"
-    if last and kind == "lead" and last["kind"] != "lead":
+    if (last and kind == "lead" and last["kind"] != "lead"
+            and not (source == "nature_research" and row.get("fulltext_status") == "retracted")):
         # An index-only crawl must not replace the verified body with a teaser.
         return last["id"], "unchanged"
     cur.execute(
@@ -164,6 +167,9 @@ def present(v, full=True, tables=True):
             "license_url",
             "pdf_url",
             "fulltext_status",
+            "fulltext_version", "fulltext_title", "fulltext_source", "fulltext_url",
+            "fulltext_id", "fulltext_evidence", "fulltext_authors", "fulltext_license",
+            "fulltext_license_url", "license_scope", "version_note", "text_sha256", "related_reading",
             "pdf_pages",
             "pdf_parser",
             "pdf_sha256",

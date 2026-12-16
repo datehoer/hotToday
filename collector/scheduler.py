@@ -59,7 +59,13 @@ def tick():
                 "UPDATE content.source SET next_due=now()+%s*interval '1 second' WHERE source=%s",
                 (interval, key),
             )
-        return due
+    # A problem in optional public-copy checks must never roll back normal feed scheduling.
+    if registry.catalog().get("nature_research", {}).get("enabled"):
+        from . import nature_backfill
+
+        with db.transaction() as cur:
+            due.extend(nature_backfill.schedule(cur))
+    return due
 
 
 def queued_round(keys, timeout=2400):

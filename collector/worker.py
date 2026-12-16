@@ -14,7 +14,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from psycopg2 import DataError, IntegrityError
 from psycopg2.extras import Json
 
-from . import articles, boards, db, detail_cache, diagnostics, jobs, nature, network, quality, registry
+from . import articles, boards, db, detail_cache, diagnostics, jobs, nature, nature_backfill, network, quality, registry
 from .transport import FetchError
 
 log = logging.getLogger(__name__)
@@ -111,6 +111,8 @@ def finish(conn, run, raw, board, rows, stats):
                 if key == nature.SOURCE and (pdf := run.get("nature_pdfs", {}).get(row.get("doi"))):
                     nature.save(cur, row, pdf)
                 version, change = articles.store(cur, key, row)
+                if key == nature.SOURCE and run["details"]:
+                    nature_backfill.record(cur, run, row, stats)
                 channel = row.get("feed_channel") or ""
                 observed = {k: row[k] for k in ("feed_channel", "board_rank", "hot_value") if k in row}
                 observed.update(reuse)

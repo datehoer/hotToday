@@ -80,3 +80,13 @@ python -m collector.nature_backfill --recheck --limit 25
 ```
 
 用输出中的 `after` 作为下一页的 `--after` 值。预览默认不写数据库。已排队或执行中的同一链接会跳过。每篇任务的 `stats.fulltext`、`pdf_downloaded`、`pdf_cached` 可用于核对结果。旧版本和已有快照保持不变。
+
+### 公开版本与定期补采
+
+Nature 研究论文继续使用出版 DOI 和原始摘要。目录任务首先处理正式版。未获全文时，调度器按 DOI 提交低优先级的单篇任务，文章离开 RSS 后仍能检查。时间按 UTC 出版日计算，第一次发现立即查，以后检查第 3、7、14、30、90、180、365 天。错过的日期合并检查。部分渠道失败时提前至 24 小时内重查，整轮不可用时 6 小时后重试。重复刷新目录不会重新开始计时。正式版、已隔离的非商业全文和撤稿停止定期检查。
+
+- PMC 用 DOI 查询 PMCID 并核对 NCBI XML。Europe PMC 检索作者、主题或关联 DOI，必要时回退到 PMID。只提取符合条件的正文段落，摘要和附件不能充当正文。
+- arXiv 同时按 DOI、作者和标题词查找。自动采用须满足索引及版本页均指向出版 DOI，版本页明确许可，PDF 首页编号、标题及作者相符。标题相近的其他结果只供复核。
+- bioRxiv、medRxiv 查询正式 DOI 与预印本的对应关系，核对最新版本及 PDF。Crossref 查询 is-preprint-of，含 Research Square，关联至 Europe PMC 的公开 XML。OpenAlex 仅对允许的机构库地址验证 PDF。OpenAIRE 提供候选链接。一般网页、机构新闻、无许可或不明确的稿件不能作为正文。
+- 公开渠道自动采用范围为 CC BY 4.0。正文的来源、题名、编号、版本、许可分别见 fulltext_source、fulltext_title、fulltext_id、fulltext_version、fulltext_license_url。license_scope 指向适用版本，不得把预印本授权写到期刊版。机构介绍只提供 related_reading 链接。version_note 可记录经核对的版本差异。
+- 正式版对应 publishedVersion，作者接收稿对应 acceptedVersion，原始投稿稿对应 submittedVersion。文章 API 支持 content_status=complete、accepted_manuscript、preprint 分开查询。查询摘要或目录时不用下载全文。content.nature_review 保存各 DOI 的下次检查日期、最近任务及渠道结果，任务统计 public_lookup 保留各站状态和候选。旧快照保持不变。

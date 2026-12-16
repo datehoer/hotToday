@@ -130,4 +130,13 @@ CREATE TABLE IF NOT EXISTS content.nature_pdf (
     fetched_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 REVOKE ALL ON content.nature_pdf FROM PUBLIC;
+-- Public copy review dates are independent of the RSS feed window.
+CREATE TABLE IF NOT EXISTS content.nature_review (
+    doi text PRIMARY KEY, url text NOT NULL, published date NOT NULL,
+    next_check timestamptz, checked_at timestamptz, last_run bigint,
+    status text NOT NULL, evidence jsonb NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS nature_review_due ON content.nature_review(next_check)
+    WHERE next_check IS NOT NULL;
+REVOKE ALL ON content.nature_review FROM PUBLIC;
 COMMIT;

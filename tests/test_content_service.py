@@ -206,6 +206,54 @@ class Database(unittest.TestCase):
     def submit(self, **kw):
         return self.call("POST", "/collections", 202, **{"sources": ["demo"], **kw})
 
+    def test_nature_scheduled_review_preserves_publisher_and_deduplicates(self):
+        from collector import nature, nature_backfill, nature_public
+
+        key = nature.SOURCE
+        self.catalog[key] = dict(self.catalog["demo"], name=key, source=key)
+        registry.providers()[key] = SimpleNamespace(accepts=lambda k, u: True)
+        url = "https://www.nature.com/articles/s41586-026-12345-z"
+        doi = "10.1038/s41586-026-12345-z"
+        row = nature.lead(dict(hot_url=url, hot_label="Published", doi=doi, summary="Published summary",
+                               article_date=(NOW.date()-timedelta(days=7)).isoformat()), {})
+        row.update(fulltext_status="no_open_license", lead_reason="restricted")
+        with db.transaction() as cur:
+            db.sync_sources(cur, self.catalog)
+            cur.execute("UPDATE content.source SET next_due=now()+interval '2 days'")
+            cur.execute("DELETE FROM content.nature_review")
+            articles.store(cur, key, row)
+            nature_backfill.record(cur, dict(details=True, url=""), row, {})
+        self.assertEqual(len(scheduler.tick()), 1)
+        self.assertEqual(scheduler.tick(), [])
+        copy = nature_public.result("arXiv", "submittedVersion", "https://arxiv.org/abs/2612.12345v1",
+                                    "Draft title", "2612.12345v1", "DOI", content="draft text")
+        async def discover(row, work, audit, previous):
+            audit["checks"] = {"arXiv": "verified"}
+            return copy
+        with (patch.object(nature, "locations", return_value={"https://doi.org/" + doi: {
+                "open_access": {"is_oa": False}}}), patch.object(nature_public, "discover", discover)):
+            self.assertTrue(worker.once())
+        self.assertEqual(scheduler.tick(), [])
+        item, = self.call("GET", "/articles?sources=nature_research&include=content&content_status=preprint")["items"]
+        self.assertEqual((item["summary"], item["content"]), ("Published summary", "draft text"))
+        self.assertEqual(item["fulltext_title"], "Draft title")
+        self.assertNotIn("license", item)
+        self.assertFalse(self.call("GET", "/articles?sources=nature_research&content_status=complete")["items"])
+        with db.transaction() as cur:
+            cur.execute("SELECT next_check FROM content.nature_review WHERE doi=%s", (doi,))
+            self.assertEqual(cur.fetchone()["next_check"].date(), NOW.date()+timedelta(days=7))
+            # A normal RSS refresh must re-use the exact manuscript and not reset the milestone.
+            refreshed = dict(row)
+            asyncio.run(nature_public.supplement(refreshed, {}, item, {"url": ""}, {}))
+            self.assertEqual(refreshed["content"], "draft text")
+            nature_backfill.record(cur, dict(details=True, url=""), refreshed, {})
+            self.assertEqual(articles.store(cur, key, refreshed)[1], "unchanged")
+            cur.execute("SELECT next_check FROM content.nature_review WHERE doi=%s", (doi,))
+            self.assertEqual(cur.fetchone()["next_check"].date(), NOW.date()+timedelta(days=7))
+            nature_backfill.record(cur, dict(details=True, url=""), dict(row, fulltext_status="complete"), {})
+            cur.execute("SELECT next_check FROM content.nature_review WHERE doi=%s", (doi,))
+            self.assertIsNone(cur.fetchone()["next_check"])
+
     def test_nature_backfill_separates_nc_body_and_reuses_pdf(self):
         from collector import nature, nature_backfill
 

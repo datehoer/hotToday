@@ -67,7 +67,7 @@ async def by_url(url):
 
 async def locations(dois):
     query = urlencode({"filter": "doi:" + "|".join("https://doi.org/" + doi for doi in dois),
-                       "select": "doi,is_retracted,open_access,locations", "per_page": len(dois)})
+                       "select": "doi,ids,is_retracted,open_access,locations", "per_page": len(dois)})
     data = await metadata(str(URL("https://api.openalex.org/works?" + query)))
     return {work["doi"]: work for work in data["results"]}
 
@@ -93,7 +93,7 @@ def permission(work, record, row):
             return key
 
 
-async def extract(raw, row):
+async def extract(raw, row, *, verify=None):
     if not raw.startswith(b"%PDF-") or not raw.rstrip().endswith(b"%%EOF"):
         raise ValueError
     for engine in ("pypdf", "pypdfium2"):
@@ -114,10 +114,13 @@ async def extract(raw, row):
             continue
         pages = json.loads(output)
         text = "\n\n".join(pages)
-        if (len(pages) >= 2 and len(text) >= 5000 and all(p.strip() for p in pages)
-                and re.search(re.escape(row["doi"]) + r"(?![\w-])", pages[0])
-                and normalize(row["hot_label"]) in normalize(pages[0])
-                and row["license_url"].removeprefix("https://") in "".join(text.split())):
+        if len(pages) < 2 or len(text) < 5000 or not all(p.strip() for p in pages):
+            continue
+        valid = verify(pages[0], text) if verify else (
+            re.search(re.escape(row["doi"]) + r"(?![\w-])", pages[0])
+            and normalize(row["hot_label"]) in normalize(pages[0])
+            and row["license_url"].removeprefix("https://") in "".join(text.split()))
+        if valid:
             return dict(content=text, pdf_parser=engine, pdf_pages=len(pages),
                         pdf_sha256=sha256(raw).hexdigest())
     raise ValueError
@@ -173,7 +176,7 @@ def lead(row, previous):
     return clean
 
 
-async def enrich(rows, stats, pending, record=None):
+async def enrich(rows, stats, pending, record=None, *, works=None):
     targets = {}
     for row in rows:
         if doi := identifier(row):
@@ -183,11 +186,15 @@ async def enrich(rows, stats, pending, record=None):
             row["fulltext_status"] = "invalid_identifier"
     if not targets:
         return
-    works = await locations(targets)
+    if works is None:
+        works = await locations(targets)
     for doi, row in targets.items():
         work = works.get("https://doi.org/" + doi)
         if not work:
             row["fulltext_status"] = "metadata_unavailable"
+            continue
+        if work.get("is_retracted") is True:
+            row.update(fulltext_status="retracted", lead_reason="restricted")
             continue
         if work.get("open_access", {}).get("is_oa") is False:
             row.update(fulltext_status="no_open_license", lead_reason="restricted")
@@ -234,7 +241,19 @@ async def collect(site, run, deadline):
     pending = run["nature_pdfs"] = {}
     try:
         async with asyncio.timeout_at(deadline - 3):
-            await enrich(rows, stats, pending, record)
+            from . import nature_public
+
+            dois = [doi for r in rows if (doi := identifier(r))]
+            try:
+                works = await locations(dois) if dois else {}
+            except (transport.FetchError, ValueError, KeyError, TypeError):
+                works = {}
+                stats["errors"].append({"stage": "metadata", "reason": "openalex_unavailable"})
+            await enrich(rows, stats, pending, record, works=works)
+            for row in rows:
+                if identifier(row):
+                    work = works.get("https://doi.org/" + row["doi"], {})
+                    await nature_public.supplement(row, work, previous.get(row["hot_url"], {}), run, stats)
     except Exception as exc:  # Keep the feed and already verified articles if an API or parser fails.
         stats["errors"].append({"stage": "nature_pdf", "reason": getattr(exc, "reason", type(exc).__name__)})
     for row in rows:
@@ -242,6 +261,6 @@ async def collect(site, run, deadline):
             row["fulltext_status"] = "deferred"
     stats["fulltext"] = dict(Counter(row["fulltext_status"] for row in rows))
     stats["pdf_downloaded"] = len(pending)
-    stats["article"] = stats["fulltext"].get("complete", 0)
+    stats["article"] = sum(row["article_kind"] == "article" for row in rows)
     stats["lead"] = len(rows) - stats["article"]
     return rows, stats
