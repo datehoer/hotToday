@@ -7,6 +7,30 @@ import time
 from . import db, jobs, registry
 
 
+def _defer_rejected_feed(cur, key, interval):
+    """Back off only after repeated index refusals. Never suppress a manual run."""
+    if interval >= 21600:
+        return False
+    cur.execute(
+        """WITH recent AS (
+             SELECT finished_at,state,stats #>> '{errors,0,stage}' AS stage,
+                    stats #>> '{errors,0,reason}' AS reason
+             FROM content.collection_run
+             WHERE source=%s AND url='' AND state IN ('failed','ok')
+             ORDER BY id DESC LIMIT 3
+           ), retry AS (
+             SELECT max(finished_at) + %s * interval '1 second' AS at
+             FROM recent HAVING count(*)=3
+             AND count(*) FILTER (WHERE state='failed' AND stage='index'
+                AND reason IN ('http_403','http_404','challenge','access_denied'))=3
+           )
+           UPDATE content.source SET next_due=retry.at FROM retry
+           WHERE source=%s AND retry.at>now()""",
+        (key, min(interval * 4, 21600), key),
+    )
+    return cur.rowcount == 1
+
+
 def tick():
     with db.transaction() as cur:
         cur.execute("""SELECT source,interval_override FROM content.source WHERE next_due<=now()
@@ -21,6 +45,8 @@ def tick():
             if not spec or not spec["enabled"] or (spec["public_board"] and not override):
                 continue
             interval = override or spec["interval_seconds"]
+            if not override and not spec["public_board"] and _defer_rejected_feed(cur, key, interval):
+                continue
             job = jobs.submit(
                 cur,
                 sources=[key],

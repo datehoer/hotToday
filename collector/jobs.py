@@ -72,7 +72,7 @@ def submit(
             )
         else:
             cur.execute(
-                """SELECT id,finished_at,item_limit FROM content.collection_run
+                """SELECT id,queued_at,finished_at,item_limit FROM content.collection_run
               WHERE source=%s AND url='' AND state='ok'
               AND (NOT %s OR (details AND coalesce((stats->>'details_ok')::boolean,true)))
               ORDER BY finished_at DESC LIMIT 1""",
@@ -80,10 +80,13 @@ def submit(
             )
         last = cur.fetchone()
         previous = last["id"] if last else None
+        # next_due is measured from submission. A long request must not cause
+        # the following scheduled batch to reuse an entire previous cycle.
+        age_field = "queued_at" if trigger == "scheduled" and not url else "finished_at"
         fresh = (
             last
             and last["item_limit"] >= count
-            and (datetime.now(UTC) - last["finished_at"]).total_seconds() <= max_age_seconds
+            and (datetime.now(UTC) - last[age_field]).total_seconds() <= max_age_seconds
         )
         if mode == "cached" or (mode == "if_stale" and fresh):
             run, origin = previous, "cache" if previous else "miss"

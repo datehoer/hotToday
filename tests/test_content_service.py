@@ -444,6 +444,37 @@ class Database(unittest.TestCase):
         last = self.call("GET", "/sources/demo/history")["items"]
         self.assertEqual([(v["id"], v["attempts"]) for v in last], [(first["id"], 2)])
 
+    def test_scheduled_batches_measure_cache_age_from_submission(self):
+        self.submit(mode="force")
+        self.assertTrue(worker.once())
+        with db.transaction() as cur:
+            cur.execute("""UPDATE content.collection_run SET queued_at=now()-interval '30 minutes',
+                        started_at=now()-interval '30 minutes',finished_at=now()-interval '28 minutes'
+                        WHERE source='demo'""")
+            for trigger, expected in [("api", "cache"), ("scheduled", "new")]:
+                job = jobs.submit(cur, sources=["demo"], max_age_seconds=1740, trigger=trigger)
+                self.assertEqual(jobs.describe(cur, job)["runs"][0]["origin"], expected)
+
+    def test_repeated_index_refusals_defer_only_automatic_feed_runs(self):
+        with db.transaction() as cur:
+            for source in ("demo", "other"):
+                for n in range(3):
+                    cur.execute("""INSERT INTO content.collection_run
+                                (source,details,item_limit,state,finished_at,stats)
+                                VALUES (%s,true,1,'failed',now()-%s*interval '30 minutes',
+                                        '{"errors":[{"stage":"index","reason":"http_403"}]}')""",
+                                (source, 3-n))
+        self.call("PATCH", "/sources/other/schedule", 200, interval_seconds=600)
+        self.assertEqual(len(scheduler.tick()), 1)
+        with db.transaction() as cur:
+            cur.execute("SELECT next_due>now()+interval '85 minutes' AS delayed FROM content.source WHERE source='demo'")
+            self.assertTrue(cur.fetchone()["delayed"])
+        self.submit(mode="force", priority="high")
+        self.assertTrue(worker.once())
+        with db.transaction() as cur:
+            cur.execute("UPDATE content.source SET next_due=now() WHERE source='demo'")
+        self.assertEqual(len(scheduler.tick()), 1)
+
     def test_schedule_and_boards(self):
         self.call("PATCH", "/sources/other/schedule", 200, interval_seconds=600)
         self.assertEqual(len(scheduler.tick()), 2)

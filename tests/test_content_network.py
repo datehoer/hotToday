@@ -515,6 +515,26 @@ class NetworkTests(unittest.IsolatedAsyncioTestCase):
 
 
 class BoardTests(unittest.TestCase):
+    def test_huxiu_stops_after_complete_board_only(self):
+        spec = plugins._load(plugins.SOURCES_DIR / "huxiu", True)
+        mod = spec["func"].__globals__
+        start = b'<html><body><div class="top hot-article-wrap">'
+        entry = '<div class="article-wrap__info"><a href="/article/1.html"><h3>测试新闻</h3></a></div>'.encode()
+
+        def stream():
+            yield start + entry[:-8]
+            yield entry[-8:] + b"</div>"
+            raise AssertionError("unrelated page tail was read")
+
+        rows = mod["_parse"](mod["_read_board"](stream()))
+        self.assertEqual([(r["title"], r["url"]) for r in rows],
+                         [("测试新闻", "https://www.huxiu.com/article/1.html")])
+        with self.assertRaises(RuntimeError):
+            mod["_read_board"]([start + entry])
+        with self.assertRaises(RuntimeError):
+            mod["_read_board"]([start + b"</div>"])
+
+
     def test_yiche_refreshes_time_and_rejects_business_errors(self):
         spec = plugins._load(plugins.SOURCES_DIR / "yiche", True)
         mod = spec["func"].__globals__
