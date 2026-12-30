@@ -113,7 +113,16 @@ def upsert(cur, rows, *, preserve_existing=False):
         sql = """INSERT INTO hot_topic
                  (source,title,url,hot_value,first_seen,last_seen,seen_count)
                  VALUES %s ON CONFLICT (source,title) DO NOTHING"""
-    execute_values(cur, sql, rows, page_size=BATCH)
+        execute_values(cur, sql, rows, page_size=BATCH)
+        return len(rows)
+    upserted = execute_values(cur, sql + " RETURNING id, last_seen", rows, page_size=BATCH, fetch=True)
+    if upserted:
+        execute_values(cur, """
+            UPDATE public.hot_topic_embedding e
+            SET window_ts = ((v.last_seen / 604800) + 1) * 604800
+            FROM (VALUES %s) AS v(id, last_seen)
+            WHERE e.topic_id = v.id AND e.window_ts < v.last_seen
+        """, upserted, page_size=BATCH)
     return len(rows)
 
 

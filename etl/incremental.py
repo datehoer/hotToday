@@ -28,7 +28,7 @@ from etl.history import Metrics, lock_source, write_batch  # noqa: E402
 from etl import primary  # noqa: E402
 
 BATCH = 500
-EXCLUDE = {'hot_topic', 'hot_topic_detail', 'etl_checkpoint', 'agent_block_log'}  # agent_block_log 是 hot-rank-web 的表
+EXCLUDE = {'hot_topic', 'hot_topic_embedding', 'hot_topic_detail', 'etl_checkpoint', 'agent_block_log'}  # agent_block_log 是 hot-rank-web 的表
 
 # 幂等 upsert: 重复处理同批不重复累加 seen_count
 UPSERT_SQL = """
@@ -41,6 +41,7 @@ UPSERT_SQL = """
                           ELSE hot_topic.seen_count END,
         url        = COALESCE(NULLIF(hot_topic.url, ''), EXCLUDED.url),
         hot_value  = COALESCE(NULLIF(hot_topic.hot_value, ''), EXCLUDED.hot_value)
+    RETURNING id, last_seen
 """
 
 CHECKPOINT_SQL = """
@@ -101,7 +102,14 @@ def process_batch(conn, cur, table, rows):
         return 0
     vals = [(table, t, e['url'], e['hot'], e['first'], e['last'], e['count'])
             for t, e in items_by_title.items()]
-    execute_values(cur, UPSERT_SQL, vals, page_size=BATCH)
+    upserted = execute_values(cur, UPSERT_SQL, vals, page_size=BATCH, fetch=True)
+    if upserted:
+        execute_values(cur, """
+            UPDATE public.hot_topic_embedding e
+            SET window_ts = ((v.last_seen / 604800) + 1) * 604800
+            FROM (VALUES %s) AS v(id, last_seen)
+            WHERE e.topic_id = v.id AND e.window_ts < v.last_seen
+        """, upserted, page_size=BATCH)
     return len(vals)
 
 

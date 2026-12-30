@@ -73,9 +73,18 @@ def _topics(cur, source, topics, backfill):
                 hot_value = COALESCE(NULLIF(t.hot_value,''), v.heat)
             FROM (VALUES %s) AS v(source,title,url,heat,first_seen,last_seen,n)
             WHERE t.source = v.source AND t.title = v.title
-            RETURNING t.title,t.id
+            RETURNING t.title, t.id, t.last_seen
         """, existing, page_size=500, fetch=True)
-        ids.update(updated)
+        ids.update((title, tid) for title, tid, _ in updated)
+        # Advance the 7-day ceiling bucket on hot_topic_embedding only when
+        # last_seen crosses into a new week, avoiding hourly HNSW re-inserts.
+        if updated:
+            execute_values(cur, """
+                UPDATE public.hot_topic_embedding e
+                SET window_ts = ((v.last_seen / 604800) + 1) * 604800
+                FROM (VALUES %s) AS v(id, last_seen)
+                WHERE e.topic_id = v.id AND e.window_ts < v.last_seen
+            """, [(tid, last_seen) for _, tid, last_seen in updated], page_size=500)
     elif existing:
         cur.execute("SELECT title, id FROM public.hot_topic WHERE source=%s AND title=ANY(%s)",
                     (source, [v[1] for v in existing]))
