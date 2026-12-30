@@ -144,7 +144,7 @@ class MaintenanceTests(Signing, unittest.TestCase):
         self.cur = self.conn.cursor()
         with self.conn:
             self.cur.execute("""
-                TRUNCATE douban_movie, hot_topic, etl_checkpoint, rank_store.capture,
+                TRUNCATE douban_movie, hot_topic, hot_topic_embedding, etl_checkpoint, rank_store.capture,
                   rank_store.board_history, rank_store.current_board, rank_store.raw_pending,
                   rank_store.raw_day, rank_store.history_cursor, rank_store.url_dict RESTART IDENTITY
             """)

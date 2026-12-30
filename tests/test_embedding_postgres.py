@@ -1,8 +1,10 @@
 """Opt-in tests for a disposable local vectest database. See docs/embedding-queue.md."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from hashlib import sha256
 import os
+import time
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
@@ -241,6 +243,34 @@ class JobTests(unittest.TestCase):
         """, (self.ids, str(VECTOR))), [(2,)])
         self.seed()
         self.assertEqual(self.claim().items[0][1], self.source + ": changed")
+
+    def test_finish_rechecks_input_and_week_after_concurrent_topic_update(self):
+        changed = self.add("original")
+        refreshed = self.add("recent")
+        self.seed()
+        batch = self.claim()
+        with closing(local_connection()) as worker, ThreadPoolExecutor(max_workers=1) as pool:
+            with self.conn, self.conn.cursor() as writer:
+                writer.execute("UPDATE hot_topic SET title='revised' WHERE id=%s", (changed,))
+                writer.execute("UPDATE hot_topic SET last_seen=604801 WHERE id=%s", (refreshed,))
+                worker_pid = worker.get_backend_pid()
+                result = pool.submit(jobs.finish, worker, batch, [VECTOR, VECTOR], None)
+                # Release the update only once the worker is waiting on our transaction.
+                deadline = time.monotonic() + 5
+                while True:
+                    writer.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+                                   (worker_pid,))
+                    if writer.fetchone()[0]:
+                        break
+                    if result.done() or time.monotonic() >= deadline:
+                        self.fail("worker did not wait for the concurrent update")
+                    time.sleep(0.01)
+            self.assertEqual(result.result(timeout=5), (1, 0))
+        self.assertEqual(self.query("""
+            SELECT t.has_embedding, e.window_ts FROM hot_topic t
+            LEFT JOIN hot_topic_embedding e ON e.topic_id=t.id
+            WHERE t.id=ANY(%s) ORDER BY t.id
+        """, (self.ids,)), [(False, None), (True, 1209600)])
 
     def test_write_failure_rolls_back_vectors_and_status(self):
         self.add("a")

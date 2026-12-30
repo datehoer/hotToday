@@ -1,6 +1,7 @@
 -- ============================================================================
 -- hotToday 清洗链路 schema (migration)
--- 新增 3 张表: hot_topic / hot_topic_detail / etl_checkpoint
+-- 空白库初始化: hot_topic / hot_topic_embedding / hot_topic_detail / etl_checkpoint
+-- 已有单表库需单独迁移向量和回填 has_embedding。此脚本不迁移存量数据。
 -- 由 etl/incremental.py + etl/embedding_backfill.py 使用
 --
 -- 应用方式:

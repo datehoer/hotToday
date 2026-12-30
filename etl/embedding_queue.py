@@ -79,6 +79,7 @@ def enqueue(conn, model, version, limit, table=None):
                     JOIN public.hot_topic t ON t.id = c.id
                     WHERE NOT t.has_embedding AND c.reusable IS NOT NULL
                       AND {HASH_SQL} = c.fingerprint
+                    ORDER BY t.id FOR NO KEY UPDATE OF t
                     ON CONFLICT (topic_id) DO NOTHING
                     RETURNING topic_id
                 ), marked AS (
@@ -157,6 +158,8 @@ def finish(conn, batch, embeddings, error):
     done, failed = 0, batch.failed
     with conn, conn.cursor() as cur:
         if good:
+            # Lock topics after the provider returns so concurrent edits are visible
+            # when checking the input and computing the window boundary.
             statuses = execute_values(cur, f"""
                 WITH owned AS MATERIALIZED (
                     SELECT j.id, j.topic_id, j.input_sha256, v.emb
@@ -171,6 +174,7 @@ def finish(conn, batch, embeddings, error):
                     FROM owned o
                     JOIN public.hot_topic t ON t.id = o.topic_id
                     WHERE NOT t.has_embedding AND {HASH_SQL} = o.input_sha256
+                    ORDER BY t.id FOR NO KEY UPDATE OF t
                 ), inserted AS (
                     INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
                     SELECT topic_id, emb, window_ts FROM matched

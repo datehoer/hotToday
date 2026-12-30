@@ -91,7 +91,7 @@ class PrimaryTests(unittest.TestCase):
         self.cur = self.conn.cursor()
         with self.conn:
             self.cur.execute("""
-                TRUNCATE public.douban_movie, public.hot_topic, public.etl_checkpoint,
+                TRUNCATE public.douban_movie, public.hot_topic, public.hot_topic_embedding, public.etl_checkpoint,
                     rank_store.capture, rank_store.board_history, rank_store.history_cursor,
                     rank_store.url_dict, rank_store.current_board, rank_store.raw_day,
                     rank_store.raw_pending, rank_store.board_inbox, rank_store.primary_source

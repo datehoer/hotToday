@@ -13,16 +13,16 @@ BEGIN
     END IF;
     IF NOT EXISTS (
         SELECT 1 FROM pg_attribute
-        WHERE attrelid = 'public.hot_topic'::regclass AND attname = 'embedding'
+        WHERE attrelid = 'public.hot_topic_embedding'::regclass AND attname = 'embedding'
           AND atttypid = 'vector'::regtype AND atttypmod = 1536 AND NOT attisdropped
     ) THEN
-        RAISE EXCEPTION 'Expected public.hot_topic.embedding vector(1536)';
+        RAISE EXCEPTION 'Expected public.hot_topic_embedding.embedding vector(1536)';
     END IF;
 END
 $check$;
 
 CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_hot_topic_embedding_half_hnsw
-    ON public.hot_topic USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)
+    ON public.hot_topic_embedding USING hnsw ((embedding::halfvec(1536)) halfvec_cosine_ops)
     WITH (m = 16, ef_construction = 64);
 
 -- IF NOT EXISTS alone also accepts a previous interrupted build.
@@ -34,7 +34,7 @@ BEGIN
         JOIN pg_am a ON a.oid = c.relam
         JOIN pg_opclass op ON op.oid = i.indclass[0]
         WHERE i.indexrelid = 'public.idx_hot_topic_embedding_half_hnsw'::regclass
-          AND i.indrelid = 'public.hot_topic'::regclass
+          AND i.indrelid = 'public.hot_topic_embedding'::regclass
           AND a.amname = 'hnsw' AND op.opcname = 'halfvec_cosine_ops'
           AND i.indisvalid AND i.indisready AND i.indpred IS NULL
           AND pg_get_expr(i.indexprs, i.indrelid) = '(embedding)::halfvec(1536)'

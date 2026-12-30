@@ -2,11 +2,11 @@
 
 `python -m etl.window_index` 默认只读预览。它按数据库的 UTC 日期减 30 天，取当天零点的 Unix 秒数作为固定下界。例如周一建好后，新话题会自动进入索引。下周一轮换前，索引会多覆盖约一周的数据。查询仍须按请求当时的实际起始秒筛选。错过一次轮换只会让索引变大。
 
-窗口只给 `public.hot_topic` 建部分 HNSW 索引。它保留全部话题、原始 1536 维向量和现有检索开关。轮换只管理登记过的近期窗口。采集、应用启动和迁移均不会自动建窗口、启用检索或删除索引。每个保留的窗口都会增加写入成本和磁盘占用。
+窗口只给 `public.hot_topic_embedding` 建部分 HNSW 索引。它保留全部话题、原始 1536 维向量和现有检索开关。轮换只管理登记过的近期窗口。采集、应用启动和迁移均不会自动建窗口、启用检索或删除索引。每个保留的窗口都会增加写入成本和磁盘占用。
 
 ## 先在隔离库试用
 
-在项目根目录安装依赖并按 `config.example.py` 设置测试库。核对 `config.py` 与 psql 连接同一个库。需要 `public` 下的 pgvector 稳定版 0.8.0 或更高、已有的 `hot_topic.embedding vector(1536)` 和 `last_seen bigint`，以及近 30 天至少一个转为半精度后非零的向量。使用专用直连会话，避免事务级连接池。管理进程需要表所有者的索引维护权限和登记表读写权限。后台对照账号仅需原有话题读取权限、`rank_store` 的 USAGE 和 `rank_store.window_index` 的 SELECT。
+在项目根目录安装依赖并按 `config.example.py` 设置测试库。核对 `config.py` 与 psql 连接同一个库。需要 `public` 下的 pgvector 稳定版 0.8.0 或更高、已有的 `hot_topic_embedding.embedding vector(1536)` 和 `hot_topic_embedding.window_ts bigint`，以及近 30 天至少一个转为半精度后非零的向量。使用专用直连会话，避免事务级连接池。管理进程需要表所有者的索引维护权限和登记表读写权限。后台对照账号仅需话题表与向量表的读取权限、`rank_store` 的 USAGE 和 `rank_store.window_index` 的 SELECT。
 
 1. 先预览。未安装登记表时输出 `migration_required: true`。用对象所有者在目标库单独安装元数据，重复执行不会清空登记表。
 
@@ -22,7 +22,7 @@
    python -m etl.window_index --build-only --db-mount /data --min-free-gib 50 --apply
    ```
 
-3. 检查候选索引。名称应为 `idx_hot_topic_window_<cutoff>`，登记 OID 应对应同名索引。程序校验目标表、有效和就绪状态、表达式、余弦算子类以及完整谓词。谓词固定为 `embedding IS NOT NULL AND last_seen >= <cutoff>`。索引使用 `embedding::halfvec(1536)`、`m=16` 和 `ef_construction=64`。登记表的 `active` 只控制应用认可哪个窗口。PostgreSQL 仍可自行选择任一可用索引。
+3. 检查候选索引。名称应为 `idx_hot_topic_window_<cutoff>`，登记 OID 应对应同名索引。程序校验目标表、有效和就绪状态、表达式、余弦算子类以及完整谓词。谓词固定为 `window_ts >= <cutoff>`。`window_ts` 按 Unix 时间每 604800 秒分段，取话题最近出现时间所在时段的结束边界。查询仍用 `hot_topic.last_seen` 精确过滤。索引使用 `embedding::halfvec(1536)`、`m=16` 和 `ef_construction=64`。登记表的 `active` 只控制应用认可哪个窗口。PostgreSQL 仍可自行选择任一可用索引。
 
    ```sql
    SELECT w.index_name, w.cutoff, w.active, w.created_at, w.last_activated_at, w.index_oid,
@@ -59,7 +59,7 @@
 
 ## 可选的全量向量索引
 
-`etl/schema.sql` 初始化话题表时保留完整向量，不再创建 `idx_hot_topic_embedding`，也不移除已有对象。若发现业务需要全量余弦距离排序，先核对索引是否存在、磁盘、WAL、备份和写入负载，再在维护窗口用 psql 自动提交模式单独运行 `etl/embedding_full_hnsw.sql`。同名对象会让命令停止。老备份可能带有该索引的定义，恢复时应核对清单。逻辑恢复后，核对登记表中的 OID 与重建的索引一致，再开启后台对照和定时器。
+`etl/schema.sql` 初始化时将完整向量存入 `hot_topic_embedding`，不再创建 `idx_hot_topic_embedding`，也不移除已有对象。若发现业务需要全量余弦距离排序，先核对索引是否存在、磁盘、WAL、备份和写入负载，再在维护窗口用 psql 自动提交模式单独运行 `etl/embedding_full_hnsw.sql`。同名对象会让命令停止。老备份可能带有该索引的定义，恢复时应核对清单。逻辑恢复后，核对登记表中的 OID 与重建的索引一致，再开启后台对照和定时器。
 
 ## 失败排查
 
@@ -68,7 +68,7 @@
 ```sql
 SELECT c.oid, c.relname, i.indisvalid, i.indisready, i.indislive, pg_get_indexdef(c.oid)
 FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
-WHERE i.indrelid = 'public.hot_topic'::regclass AND c.relname ~ '^idx_hot_topic_(window|retiring)_';
+WHERE i.indrelid = 'public.hot_topic_embedding'::regclass AND c.relname ~ '^idx_hot_topic_(window|retiring)_';
 ```
 
 构建中止可能留下无效索引，或已建好但未登记的同名索引。程序遇到这类对象会停止，不会接管或覆盖。清理中止时，可能留有 `idx_hot_topic_retiring_...` 临时名或一条指向已删除对象的非活跃记录。停止同一维护任务，按 OID 对照两条查询，请数据库维护人员核准对象、状态和依赖后再修复。未确认身份时保留现场。

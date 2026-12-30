@@ -143,6 +143,7 @@ async def run_legacy(conn, client, limit, table, batch, concurrency):
                         JOIN (VALUES %s) AS v(id, source, title, emb) ON t.id = v.id
                         WHERE NOT t.has_embedding
                           AND t.source = v.source AND t.title = v.title
+                        ORDER BY t.id FOR NO KEY UPDATE OF t
                     ), inserted AS (
                         INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
                         SELECT id, emb, window_ts FROM matched
