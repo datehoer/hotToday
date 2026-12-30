@@ -3,30 +3,45 @@
 import argparse
 import logging
 import time
+from datetime import timedelta
 
 from . import db, jobs, registry
 
 
 def _defer_rejected_feed(cur, key, interval):
-    """Back off only after repeated index refusals. Never suppress a manual run."""
+    """Delay automatic refreshes after consecutive failures of the feed itself."""
     if interval >= 21600:
         return False
     cur.execute(
-        """WITH recent AS (
-             SELECT finished_at,state,stats #>> '{errors,0,stage}' AS stage,
-                    stats #>> '{errors,0,reason}' AS reason
-             FROM content.collection_run
-             WHERE source=%s AND url='' AND state IN ('failed','ok')
-             ORDER BY id DESC LIMIT 3
-           ), retry AS (
-             SELECT max(finished_at) + %s * interval '1 second' AS at
-             FROM recent HAVING count(*)=3
-             AND count(*) FILTER (WHERE state='failed' AND stage='index'
-                AND reason IN ('http_403','http_404','challenge','access_denied'))=3
-           )
-           UPDATE content.source SET next_due=retry.at FROM retry
-           WHERE source=%s AND retry.at>now()""",
-        (key, min(interval * 4, 21600), key),
+        """SELECT finished_at,
+                  CASE WHEN state='failed' AND stats #>> '{errors,0,stage}'='index'
+                       THEN stats #>> '{errors,0,reason}' END AS reason
+           FROM content.collection_run
+           WHERE source=%s AND url='' AND state IN ('failed','ok')
+           ORDER BY id DESC LIMIT %s""",
+        (key, 6 if key == "indianexpress" else 3),
+    )
+    recent = cur.fetchall()
+    if len(recent) < 3:
+        return False
+    reasons = [r["reason"] for r in recent]
+    denied = {"http_403", "challenge", "access_denied"}
+    if key == "indianexpress" and len(reasons) == 6 and set(reasons) <= denied:
+        factor = 12
+    elif set(reasons[:3]) <= denied | {"http_404"}:
+        factor = 4
+    elif key == "dawn" and set(reasons[:3]) <= {"http_504", "scraper_http_504"}:
+        factor = 2
+    else:
+        return False
+    # Base the next attempt on the failed run, never on the time of this tick.
+    last = max((r["finished_at"] for r in recent[:3] if r["finished_at"]), default=None)
+    if not last:
+        return False
+    retry = last + timedelta(seconds=min(interval * factor, 21600))
+    cur.execute(
+        "UPDATE content.source SET next_due=%s WHERE source=%s AND %s>now()",
+        (retry, key, retry),
     )
     return cur.rowcount == 1
 

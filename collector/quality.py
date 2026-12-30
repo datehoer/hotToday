@@ -50,7 +50,7 @@ def describe(run, rows, board, errors):
         detail = "unknown"
     days = []
     for row in rows:
-        stamp, day = publication(dict(row))
+        stamp, day = publication(dict(row, source=source))
         if stamp or day:
             days.append(stamp.date() if stamp else day)
     latest = max(days, default=None)

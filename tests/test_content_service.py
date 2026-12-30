@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 from psycopg2 import sql
 
 from api.main import app
-from collector import articles, db, jobs, quality, registry, scheduler, transport, worker
+from collector import articles, db, jobs, news_reader, quality, registry, scheduler, snapshots, transport, worker
 
 URI = "https://example.org/news/one"
 PREFIX = "/internal/v1"
@@ -26,7 +26,55 @@ DSN = os.getenv("HOTDAY_TEST_DSN")
 NOW = datetime.now(UTC)
 
 
+def brasil_item():
+    url = "https://agenciabrasil.ebc.com.br/economia/noticia/2024-01/example"
+    record = dict(hot_url=url, feed_channel="agenciabrasil_news",
+                  feed_published_at="2024-01-01T21:17:26-03:00")
+    return dict(record, source="agenciabrasil", source_record=record,
+                visible_published_at="2024-01-01T21:17-03:00",
+                article_published_at="2024-01-02T00:17:26-03:00")
+
+
 class Boundaries(unittest.TestCase):
+    def test_brasil_timing_requires_the_same_article_and_minute(self):
+        row = brasil_item()
+        stamp, day = articles.publication(row)
+        self.assertEqual(stamp.isoformat(), row["feed_published_at"])
+        self.assertIsNone(day)
+        self.assertEqual(row, brasil_item())
+        original = datetime.fromisoformat(row["article_published_at"])
+        future = (datetime.now(UTC) + timedelta(days=1)).replace(second=0, microsecond=0).isoformat()
+        for changes in (
+            dict(visible_published_at=None), dict(visible_published_at="invalid"),
+            dict(visible_published_at="2024-01-01T21:17"),
+            dict(visible_published_at="2024-01-01T21:18-03:00"),
+            dict(source="other"), dict(feed_channel="other"), dict(source_record=None),
+            dict(source_record=dict(row["source_record"], hot_url=row["hot_url"] + "-different")),
+            dict(source_record=dict(row["source_record"], feed_published_at="2023-01-01T21:17Z")),
+            dict(visible_published_at=future, feed_published_at=future,
+                 source_record=dict(row["source_record"], feed_published_at=future)),
+        ):
+            with self.subTest(changes=changes):
+                self.assertEqual(articles.publication(dict(row, **changes)), (original, None))
+        del row["source"]
+        q = quality.describe(dict(source="agenciabrasil", url="", details=True), [row], None, [])
+        self.assertEqual(q["latest_publication"], "2024-01-01")
+
+    def test_openai_large_documents_have_a_local_bounded_allowance(self):
+        async def check():
+            url = "https://openai.com/index/example/"
+            with patch.object(transport, "fetch", new_callable=AsyncMock) as fetch:
+                for source, stage, explicit, expected in (
+                    ("openai", "detail", {}, 5 * 1024 * 1024),
+                    ("openai", "index", {}, None),
+                    ("openai", "detail", {"max_bytes": 800}, 800),
+                    ("other", "detail", {}, None),
+                ):
+                    reader = news_reader.NewsReader(source)
+                    await reader.fetch(url, stage=stage, allowed=lambda u: u == url, **explicit)
+                    self.assertEqual(fetch.await_args.kwargs.get("max_bytes"), expected)
+        asyncio.run(check())
+
     def test_quality_recognizes_clean_partial_and_stale_publications(self):
         run = dict(source="nature_news", url="", details=True)
         lead = example(article_kind="lead", content="", summary="Teaser", lead_reason="restricted")
@@ -205,6 +253,29 @@ class Database(unittest.TestCase):
 
     def submit(self, **kw):
         return self.call("POST", "/collections", 202, **{"sources": ["demo"], **kw})
+
+    def test_brasil_snapshot_filters_on_confirmed_time_and_preserves_metadata(self):
+        key = "agenciabrasil"
+        self.catalog[key] = dict(self.catalog["demo"], name=key, source=key)
+        registry.providers()[key] = self.site
+        # The metadata would push the article past the current cutoff.
+        stamp = datetime.now(UTC).replace(second=0, microsecond=0) - timedelta(hours=1)
+        row = example(**brasil_item())
+        row["article_published_at"] = (stamp + timedelta(hours=3)).isoformat()
+        row["visible_published_at"] = stamp.isoformat(timespec="minutes")
+        row["feed_published_at"] = row["source_record"]["feed_published_at"] = stamp.isoformat()
+        with db.transaction() as cur:
+            db.sync_sources(cur, self.catalog)
+            version, _ = articles.store(cur, key, row)
+            self.assertEqual(articles.store(cur, key, row), (version, "unchanged"))
+            cur.execute("SELECT published_at, payload FROM content.article_version WHERE id=%s", (version,))
+            stored = cur.fetchone()
+            self.assertEqual(stored["published_at"], stamp)
+            for field in ("article_published_at", "visible_published_at", "feed_published_at"):
+                self.assertEqual(stored["payload"][field], row[field])
+            for start, count in ((stamp, 1), (stamp + timedelta(seconds=1), 0)):
+                snap = snapshots.create(cur, name="brasil", since=start, sources=[key])
+                self.assertEqual(snap["report"]["written"], count)
 
     def test_nature_scheduled_review_preserves_publisher_and_deduplicates(self):
         from collector import nature, nature_backfill, nature_public

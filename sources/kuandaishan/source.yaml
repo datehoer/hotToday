@@ -2,8 +2,8 @@ key: kuandaishan
 name: 宽带山
 enabled: true
 schedule: hourly
-timeout: 5m
-retries: 2
+timeout: 75s
+retries: 1
 proxy: none
 
 fetch:
@@ -12,6 +12,9 @@ fetch:
 
 extract:
   list: $
+  generic_fallback: false
   fields:
     title: title
     url: url
+    # active_replies_24h 表示官网活跃列表中近 24 小时发帖的回复数。
+    heat: hotScore

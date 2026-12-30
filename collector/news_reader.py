@@ -114,6 +114,10 @@ class NewsReader:
 
     async def fetch(self, url, *, allowed, stage="detail", **options):
         options["stage"] = stage
+        # Long research posts include several MiB of inline figures and page data.
+        # Keep RSS, other providers and explicit smaller limits unchanged.
+        if self.source == "openai" and stage == "detail" and url.startswith("https://openai.com/index/"):
+            options.setdefault("max_bytes", 5 * 1024 * 1024)
         if self.paced and stage == "index":
             options["cache_index"] = True
         if not self.managed and not self.paced:

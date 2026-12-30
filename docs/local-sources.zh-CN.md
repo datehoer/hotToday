@@ -31,7 +31,7 @@
 | `naver_news` | [Naver 排行](https://news.naver.com/main/ranking/popularDay.naver)     | 各媒体自己的热读榜 | 未提供 |
 | `newsis`     | [NEWSIS](https://www.newsis.com/realnews/)                             | 最多阅读侧栏       | 未提供 |
 | `bizwatch`   | [Business Watch](https://news.bizwatch.co.kr/popular)                  | 财经热读           | 未提供 |
-| `dcinside`   | [DC Inside 实时精选](https://gall.dcinside.com/board/lists/?id=dcbest) | 社区精选板块       | 浏览数 |
+| `dcinside`   | [DC Inside 实时精选](https://www.dcinside.com/) | 社区精选板块       | 浏览数 |
 | `nate_pann`  | [Nate Pann](https://pann.nate.com/talk/ranking)                        | 社区实时排行       | 浏览数 |
 
 Naver 这个页面没有韩国统一总榜，也没有公开阅读数。采集时先取各媒体的第一篇，再轮到第二篇，最多保留 100 篇去重文章。榜单序号不会当成阅读数。
@@ -52,7 +52,11 @@ Naver 这个页面没有韩国统一总榜，也没有公开阅读数。采集�
 | `nzherald` | [NZ Herald RSS](https://www.nzherald.co.nz/arc/outboundfeeds/rss/section/nz/?outputType=xml) | 新西兰最新新闻 | 未提供         |
 | `tvnz`     | [TVNZ 1News](https://www.1news.co.nz/)                                                       | 首页头条       | 未提供         |
 | `cheapies` | [ChoiceCheapies](https://www.cheapies.nz/)                                                   | 社区首页优惠   | 赞同票减反对票 |
-| `geekzone` | [Geekzone](https://www.geekzone.co.nz/)                                                      | 最新讨论       | 未提供         |
+| `geekzone` | [Geekzone RSS](https://gadget.geekzone.co.nz/geekzone_forums_rss_all.asp)                                                      | 最新讨论       | 未提供         |
+
+## 宽带山的备用排序
+
+优先展示官网可用的日、周或月榜。三个榜单都为空时，从[官网当前活跃列表](https://club.kdslife.com/new/home)中选取北京时间最近 24 小时发布的帖子，按实际回复数从高到低排列。原始数据中的 `ranking=active_replies_24h` 标明这份列表只覆盖当前页。
 
 ## 抓取与验证
 

@@ -34,7 +34,7 @@ French, German and Korean titles remain in their original language.
 | `naver_news` | [Naver rankings](https://news.naver.com/main/ranking/popularDay.naver)      | Each publisher's most-read list | Not supplied |
 | `newsis`     | [NEWSIS](https://www.newsis.com/realnews/)                                  | Most-read sidebar               | Not supplied |
 | `bizwatch`   | [Business Watch](https://news.bizwatch.co.kr/popular)                       | Most-read business news         | Not supplied |
-| `dcinside`   | [DC Inside realtime best](https://gall.dcinside.com/board/lists/?id=dcbest) | Community best board            | Views        |
+| `dcinside`   | [DC Inside realtime best](https://www.dcinside.com/) | Community best board            | Views        |
 | `nate_pann`  | [Nate Pann](https://pann.nate.com/talk/ranking)                             | Realtime community ranking      | Views        |
 
 Naver does not provide an overall national rank here. Its publisher lists are
@@ -57,7 +57,11 @@ unique articles are retained. Numbered list positions are never stored as views.
 | `nzherald` | [NZ Herald RSS](https://www.nzherald.co.nz/arc/outboundfeeds/rss/section/nz/?outputType=xml) | Latest New Zealand news    | Not supplied            |
 | `tvnz`     | [TVNZ 1News](https://www.1news.co.nz/)                                                       | Homepage headlines         | Not supplied            |
 | `cheapies` | [ChoiceCheapies](https://www.cheapies.nz/)                                                   | Community front-page deals | Upvotes minus downvotes |
-| `geekzone` | [Geekzone](https://www.geekzone.co.nz/)                                                      | Most recent discussions    | Not supplied            |
+| `geekzone` | [Geekzone RSS](https://gadget.geekzone.co.nz/geekzone_forums_rss_all.asp)                                                      | Most recent discussions    | Not supplied            |
+
+## KDS fallback ranking
+
+Prefer the publisher's daily, weekly or monthly list. When all three are empty, take posts created in the last 24 hours from the [current active discussions page](https://club.kdslife.com/new/home) and sort by reply count. The raw field `ranking=active_replies_24h` identifies this page-limited sample.
 
 ## Collection and validation
 

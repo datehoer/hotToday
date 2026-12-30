@@ -1,7 +1,7 @@
 """Normalize source evidence, keep changed versions and associate exact runs."""
 
 import json
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from hashlib import sha256
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -24,7 +24,36 @@ def canonical(url):
     )
 
 
+def confirmed_brasil_time(row):
+    """Use RSS precision only when the byline and original feed item agree."""
+    if row.get("source") != "agenciabrasil" or row.get("feed_channel") != "agenciabrasil_news":
+        return None
+    from .press.sources import target
+
+    original = row.get("source_record")
+    article = target("agenciabrasil", row.get("hot_url"))
+    if (not article or not isinstance(original, dict)
+            or original.get("feed_channel") != row["feed_channel"]
+            or target("agenciabrasil", original.get("hot_url")) != article):
+        return None
+    try:
+        visible = datetime.fromisoformat(row["visible_published_at"])
+        feed = datetime.fromisoformat(row["feed_published_at"])
+        indexed = datetime.fromisoformat(original["feed_published_at"])
+        if (visible.utcoffset() is not None and feed.utcoffset() is not None
+                and indexed == feed and feed <= datetime.now(UTC)
+                and visible == feed.replace(second=0, microsecond=0)):
+            return feed.astimezone(visible.tzinfo)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
+
+
 def publication(row):
+    # Keep all three pieces of evidence in the payload. Only the timestamp
+    # used for snapshot selection and freshness changes.
+    if confirmed := confirmed_brasil_time(row):
+        return confirmed, None
     for key in ("article_published_at", "feed_published_at"):
         if not row.get(key):
             continue

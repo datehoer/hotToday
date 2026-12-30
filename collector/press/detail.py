@@ -189,7 +189,7 @@ def _parts(soup, source, url):
 def _paragraphs(soup, source, url):
     parts = []
     for node in _parts(soup, source, url):
-        value = text(node)
+        value = node.get_text(" ", strip=True) if source == "yna" and node.br else text(node)
         if source == "dawn":
             value = value.replace("\u00ad", "")
             if value.startswith("Published in Dawn, "):
@@ -217,6 +217,43 @@ def _paragraphs(soup, source, url):
     if source in PUBLISHERS and parts and parts[-1].endswith(":"):
         parts.pop()
     return parts
+
+
+def _yicai_appointment(soup, parts):
+    # A complete appointment notice can consist of one attributed sentence.
+    # Require the decision and the named appointment in the body, never just the intro.
+    if len(parts) != 1:
+        return False
+    headline = text(soup.select_one(".title h1"))
+    notice = re.fullmatch(r"据[^，。…]{2,25}，[^，。…]{2,25}(?:批准|决定|宣布)，([^。…]{6,})。", parts[0])
+    return bool(notice and len(headline) >= 6 and "任" in headline
+                and headline.replace("同志", "") == notice[1].replace("同志", ""))
+
+
+def _yonhap_table(soup, title, parts):
+    # Market and weather bulletins use short rows instead of prose paragraphs.
+    body = soup.select_one(BOARD["yna"].body)
+    paragraphs = body.find_all("p", recursive=False) if body else []
+    if not paragraphs or not parts:
+        return
+    if re.fullmatch(r"KOSPI 200 Closing Price List-[1-5]", title) and len(paragraphs) == 1:
+        # Five separately published sheets, each with 40 quotes separated by <br>.
+        lines = list(paragraphs[0].stripped_strings)
+        marker = "(END)" if title.endswith("-5") else "(MORE)"
+        if (len(lines) == 41 and lines[-1] == marker and len(paragraphs[0].find_all("br")) >= 40
+                and all(re.fullmatch(r".{1,80} [\d,]+ (?:(?:UP|DN) *[\d,]+|0)", line)
+                        for line in lines[:-1])):
+            return lines[:-1]
+    if text(paragraphs[-1]) != "(END)" or "(Yonhap) --" not in parts[0]:
+        return
+    if ("KORIBOR" in title and len(parts) == 8 and parts[1] == "Term Today (%) Previous Session (%)"
+            and all(re.fullmatch(rf"{term} -?\d+\.\d+ -?\d+\.\d+", row)
+                    for term, row in zip(("1-W", "1-M", "2-M", "3-M", "6-M", "12-M"), parts[2:]))):
+        return parts
+    if ("weather forecast" in title and len(parts) == 15 and "12 major cities" in parts[0]
+            and parts[1:3] == ["Temperature (C) Condition Possibility", "High/Low of Rain (%)"]
+            and all(re.fullmatch(r".{1,32} -?\d{1,2}/-?\d{1,2} [A-Za-z ]+ \d{1,3}", row) for row in parts[3:])):
+        return parts
 
 
 def _worldbank_links(soup):
@@ -304,6 +341,15 @@ def extract(source: str, markup: str, url: str, *, index_title: str = "") -> dic
     elif source == "federalreserve" and fields.get("attachments") and size >= 80:
         # Official one-paragraph releases sometimes consist of a decision and its exhibits.
         complete = True
+    elif source == "diyicaijing" and fields.get("article_published_at") and _yicai_appointment(soup, parts):
+        complete = True
+    elif source == "yna" and not complete:
+        title = titles[0].split(" | ", 1)[0]
+        if table := _yonhap_table(soup, title, parts):
+            return dict(fields, article_kind="article", content="\n\n".join(table))
+        if (not parts and re.fullmatch(r"KOS(?:PI|DAQ) [\d,.]+ (?:UP|DN) [\d,.]+ points \((?:open|close)\)", title)
+                and text(soup.select_one(BOARD["yna"].body)) == "(END)"):
+            return dict(fields, article_kind="lead", lead_reason="breaking_news")
     if not complete:
         if source == "yna" and any(re.match(r"(?i)^\(urgent\)\s", t) for t in titles):
             return dict(fields, article_kind="lead", lead_reason="breaking_news")
