@@ -49,12 +49,12 @@ def _preflight(cur):
         raise ValueError("requires pgvector >= 0.8.0 in public")
     cur.execute("""
         SELECT count(*) FROM pg_attribute
-        WHERE attrelid = 'public.hot_topic'::regclass AND NOT attisdropped AND
+        WHERE attrelid = 'public.hot_topic_embedding'::regclass AND NOT attisdropped AND
           ((attname = 'embedding' AND atttypid = 'public.vector'::regtype AND atttypmod = 1536)
-           OR (attname = 'last_seen' AND atttypid = 'bigint'::regtype))
+           OR (attname = 'window_ts' AND atttypid = 'bigint'::regtype))
     """)
     if cur.fetchone()[0] != 2:
-        raise ValueError("expected hot_topic.embedding vector(1536) and last_seen bigint")
+        raise ValueError("expected hot_topic_embedding.embedding vector(1536) and window_ts bigint")
     cur.execute("SELECT to_regclass('rank_store.window_index') IS NOT NULL")
     return cur.fetchone()[0]
 
@@ -81,7 +81,7 @@ def _verify(cur, cutoff, oid=None, *, alias=None):
         JOIN pg_am am ON am.oid = c.relam
         JOIN pg_opclass op ON op.oid = i.indclass[0]
         WHERE c.relnamespace = 'public'::regnamespace AND c.relname = %s
-          AND i.indrelid = 'public.hot_topic'::regclass
+          AND i.indrelid = 'public.hot_topic_embedding'::regclass
           AND i.indisvalid AND i.indisready AND i.indislive
           AND i.indnatts = 1 AND i.indkey[0] = 0 AND am.amname = 'hnsw'
           AND op.opcnamespace = 'public'::regnamespace AND op.opcname = 'halfvec_cosine_ops'
@@ -91,7 +91,7 @@ def _verify(cur, cutoff, oid=None, *, alias=None):
     # PostgreSQL prints a typed constant once the epoch no longer fits in int4.
     literal = str(cutoff) if cutoff < 2 ** 31 else f"'{cutoff}'::bigint"
     if not row or (oid is not None and row[0] != oid) or row[1] != (
-            f"((embedding IS NOT NULL) AND (last_seen >= {literal}))"):
+            f"(window_ts >= {literal})"):
         raise ValueError("window index missing, replaced, invalid or mismatched")
     return row[0]
 
@@ -102,8 +102,8 @@ def _coverage(cur, cutoff):
         raise ValueError("window omits part of the last 30 days")
     cur.execute("""
         SELECT EXISTS (
-            SELECT 1 FROM public.hot_topic
-            WHERE last_seen >= %s AND embedding IS NOT NULL
+            SELECT 1 FROM public.hot_topic_embedding
+            WHERE window_ts >= %s
               AND public.l2_norm(embedding::halfvec(1536)) > 0
         )
     """, (required,))
@@ -117,17 +117,17 @@ def _build(cur, cutoff):
     # by an interrupted concurrent build, even when its name looks familiar.
     cur.execute("SET statement_timeout = '2h'")
     cur.execute(sql.SQL("""
-        CREATE INDEX CONCURRENTLY {} ON public.hot_topic USING hnsw
+        CREATE INDEX CONCURRENTLY {} ON public.hot_topic_embedding USING hnsw
             ((embedding::halfvec(1536)) halfvec_cosine_ops)
             WITH (m = 16, ef_construction = 64)
-            WHERE embedding IS NOT NULL AND last_seen >= {}
+            WHERE window_ts >= {}
     """).format(sql.Identifier(_name(cutoff)), sql.Literal(cutoff)))
     cur.execute("SET statement_timeout = '30s'")
 
 
 def _register(cur, cutoff):
     with cur.connection:
-        cur.execute("LOCK TABLE public.hot_topic IN SHARE UPDATE EXCLUSIVE MODE")
+        cur.execute("LOCK TABLE public.hot_topic_embedding IN SHARE UPDATE EXCLUSIVE MODE")
         oid = _verify(cur, cutoff)
         cur.execute("""
             INSERT INTO rank_store.window_index (index_name, cutoff, index_oid)
@@ -140,7 +140,7 @@ def _activate(cur, target):
     # psycopg2 2.9 opens an explicit transaction here despite autocommit.
     # Readers see either the old row or the new row, never an empty interval.
     with cur.connection:
-        cur.execute("LOCK TABLE public.hot_topic IN SHARE UPDATE EXCLUSIVE MODE")
+        cur.execute("LOCK TABLE public.hot_topic_embedding IN SHARE UPDATE EXCLUSIVE MODE")
         _verify(cur, target.cutoff, target.oid)
         coverage = _coverage(cur, target.cutoff)
         cur.execute("UPDATE rank_store.window_index SET active = false WHERE active")

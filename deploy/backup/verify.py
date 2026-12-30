@@ -37,7 +37,7 @@ def windows(cur, expected):
         JOIN pg_index i ON c.oid=i.indexrelid JOIN pg_am am ON am.oid=c.relam
         JOIN pg_opclass op ON op.oid=i.indclass[0]
         WHERE c.relnamespace='public'::regnamespace AND c.relname=%s
-        AND i.indrelid='public.hot_topic'::regclass AND i.indisvalid AND i.indislive AND i.indisready
+        AND i.indrelid='public.hot_topic_embedding'::regclass AND i.indisvalid AND i.indislive AND i.indisready
         AND i.indnatts=1 AND i.indkey[0]=0 AND am.amname='hnsw'
         AND op.opcnamespace='public'::regnamespace AND op.opcname='halfvec_cosine_ops'
         AND pg_get_expr(i.indexprs,i.indrelid)='(embedding)::halfvec(1536)'
@@ -47,7 +47,7 @@ def windows(cur, expected):
         oid, pred = cur.fetchone()
         literal = str(cutoff) if cutoff < 2**31 else f"'{cutoff}'::bigint"
         require(
-            pred == f"((embedding IS NOT NULL) AND (last_seen >= {literal}))",
+            pred == f"(window_ts >= {literal})",
             "predicate",
         )
         cur.execute(
@@ -56,7 +56,7 @@ def windows(cur, expected):
         )
         if active:
             cur.execute("SET LOCAL enable_seqscan=off;SET LOCAL enable_sort=off")
-            q = """SELECT id FROM public.hot_topic WHERE last_seen >= %s AND embedding IS NOT NULL
+            q = """SELECT topic_id FROM public.hot_topic_embedding WHERE window_ts >= %s
             ORDER BY embedding::halfvec(1536) <=> array_fill(0.01,ARRAY[1536])::halfvec(1536) LIMIT 8"""
             cur.execute("EXPLAIN " + q, (cutoff,))
             require(any(name in row[0] for row in cur.fetchall()), "window plan")
@@ -95,7 +95,8 @@ def check(cur, m):
     cur.execute("SELECT count(*) FROM pg_constraint WHERE NOT convalidated")
     require(cur.fetchone()[0] == 0, "constraint")
     cur.execute(
-        """SELECT count(*) FILTER(WHERE embedding IS NULL), count(*) FILTER(WHERE vector_dims(embedding)<>1536) FROM public.hot_topic"""
+        """SELECT (SELECT count(*) FROM public.hot_topic WHERE NOT has_embedding),
+                  (SELECT count(*) FROM public.hot_topic_embedding WHERE vector_dims(embedding)<>1536)"""
     )
     pending, invalid = cur.fetchone()
     require(invalid == 0, "embedding dimensions")
@@ -122,8 +123,10 @@ def check(cur, m):
     require(cur.fetchone()[0] == rows["content.dataset"], "dataset")
     n = windows(cur, meta["windows"])
     cur.execute(
-        """SELECT id FROM hot_topic WHERE embedding IS NOT NULL AND last_seen>=%s
-       ORDER BY embedding <=> array_fill(0.01,ARRAY[1536])::vector(1536) LIMIT 8""",
+        """SELECT t.id FROM public.hot_topic t
+       JOIN public.hot_topic_embedding e ON e.topic_id = t.id
+       WHERE t.last_seen>=%s
+       ORDER BY e.embedding <=> array_fill(0.01,ARRAY[1536])::vector(1536) LIMIT 8""",
         (meta["epoch"] - 86400,),
     )
     require(len(cur.fetchall()) == 8, "exact search")

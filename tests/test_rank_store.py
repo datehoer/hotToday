@@ -179,15 +179,21 @@ class StoreTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.ingest(), history.Metrics(2, 0, 1))
         topic = self.value("SELECT id FROM hot_topic WHERE title='主 题'")
-        self.cur.execute("UPDATE hot_topic SET embedding=%s::vector WHERE id=%s",
-                         (str([1.0] * 1536), topic))
+        self.cur.execute("""
+            INSERT INTO hot_topic_embedding (topic_id, embedding, window_ts)
+            VALUES (%s, %s::vector, ((%s / 604800) + 1) * 604800);
+            UPDATE hot_topic SET has_embedding=true WHERE id=%s;
+        """, (topic, str([1.0] * 1536), START, topic))
         self.save(START + 120)
         self.save(START + 60)
         self.save(START + 60)
         self.assertEqual(self.ingest(), history.Metrics(0, 2, 3))
         self.assertEqual(self.ingest(), history.Metrics())
-        self.assertEqual(self.value("SELECT seen_count FROM hot_topic WHERE id=%s AND embedding IS NOT NULL",
-                                    (topic,)), 4)
+        self.assertEqual(self.value("""
+            SELECT t.seen_count FROM hot_topic t
+            JOIN hot_topic_embedding e ON e.topic_id = t.id
+            WHERE t.id=%s
+        """, (topic,)), 4)
         self.assertEqual(self.value("SELECT count(*) FROM rank_store.url_dict"), 2)
         hits = history.topic_history(self.cur, topic)
         self.assertEqual(len(hits), 8)

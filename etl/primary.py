@@ -48,6 +48,7 @@ def check_schema(cur):
         "rank_store.crawl_failure": ("INSERT",),
         "rank_store.etl_round": ("INSERT",),
         "public.hot_topic": ("SELECT", "INSERT", "UPDATE"),
+        "public.hot_topic_embedding": ("SELECT", "INSERT", "UPDATE"),
         "public.etl_checkpoint": ("SELECT", "INSERT", "UPDATE"),
     }
     pairs = [(table, privilege) for table, privs in required.items() for privilege in privs]

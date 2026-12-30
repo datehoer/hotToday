@@ -55,10 +55,16 @@ class JobTests(unittest.TestCase):
 
     def add(self, title, source=None, vector=None):
         rows = self.query("""
-            INSERT INTO public.hot_topic (source, title, first_seen, last_seen, embedding)
-            VALUES (%s, %s, 1, 1, %s::vector) RETURNING id
-        """, (source or self.source, title, str(vector) if vector else None))
-        self.ids.append(rows[0][0])
+            INSERT INTO public.hot_topic (source, title, first_seen, last_seen, has_embedding)
+            VALUES (%s, %s, 1, 1, %s) RETURNING id
+        """, (source or self.source, title, vector is not None))
+        tid = rows[0][0]
+        if vector is not None:
+            self.query("""
+                INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+                VALUES (%s, %s::vector, 604800)
+            """, (tid, str(vector)))
+        self.ids.append(tid)
         return self.ids[-1]
 
     def states(self):
@@ -109,8 +115,10 @@ class JobTests(unittest.TestCase):
         unmatched = self.add("old", source=alias)
         self.assertEqual(jobs.enqueue(self.conn, MODEL, self.version, 10, alias), 1)
         self.assertEqual(self.query("""
-            SELECT id, embedding IS NOT NULL FROM public.hot_topic
-            WHERE id = ANY(%s) ORDER BY id
+            SELECT t.id, t.has_embedding AND e.topic_id IS NOT NULL
+            FROM public.hot_topic t
+            LEFT JOIN public.hot_topic_embedding e ON e.topic_id = t.id
+            WHERE t.id = ANY(%s) ORDER BY t.id
         """, ([matched, unmatched],)), [(matched, True), (unmatched, False)])
         request.assert_awaited_once()
 
@@ -217,15 +225,19 @@ class JobTests(unittest.TestCase):
         self.seed()
         batch = self.claim()
         self.assertEqual(len(batch.items), 2)
-        self.query("UPDATE public.hot_topic SET embedding=%s::vector WHERE id=%s", (str(VECTOR), race))
+        self.query("""
+            INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+            VALUES (%s, %s::vector, 604800);
+            UPDATE public.hot_topic SET has_embedding=true WHERE id=%s;
+        """, (race, str(VECTOR), race))
         self.query("UPDATE public.hot_topic SET title='changed' WHERE id=%s", (changed,))
         self.assertEqual(jobs.finish(self.conn, batch, [VECTOR[::-1]] * 2, None), (0, 0))
         self.assertEqual(self.states(), [("skipped", 0, "empty_title"),
                                          ("skipped", 1, "topic_changed_or_filled"),
                                          ("skipped", 1, "topic_changed_or_filled")])
         self.assertEqual(self.query("""
-            SELECT count(*) FROM public.hot_topic
-            WHERE id=ANY(%s) AND embedding=%s::vector
+            SELECT count(*) FROM public.hot_topic_embedding
+            WHERE topic_id=ANY(%s) AND embedding=%s::vector
         """, (self.ids, str(VECTOR))), [(2,)])
         self.seed()
         self.assertEqual(self.claim().items[0][1], self.source + ": changed")
@@ -239,7 +251,7 @@ class JobTests(unittest.TestCase):
             jobs.finish(self.conn, batch, [VECTOR, [1]], None)
         self.assertEqual(self.states(), [("running", 1, None)] * 2)
         self.assertEqual(self.query("""
-            SELECT count(embedding) FROM public.hot_topic WHERE id=ANY(%s)
+            SELECT count(*) FROM public.hot_topic_embedding WHERE topic_id=ANY(%s)
         """, (self.ids,)), [(0,)])
         self.assertEqual(jobs.finish(self.conn, batch, [VECTOR, VECTOR], None), (2, 0))
 
@@ -249,7 +261,11 @@ class JobTests(unittest.TestCase):
         self.add("outside limit")
 
         async def provider(client, texts):
-            self.query("UPDATE public.hot_topic SET embedding=%s::vector WHERE id=%s", (str(VECTOR), race))
+            self.query("""
+                INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+                VALUES (%s, %s::vector, 604800);
+                UPDATE public.hot_topic SET has_embedding=true WHERE id=%s;
+            """, (race, str(VECTOR), race))
             return [VECTOR[::-1], None]
 
         with patch.object(backfill, "embed_batch", side_effect=provider) as send:
@@ -257,7 +273,9 @@ class JobTests(unittest.TestCase):
         self.assertEqual(result, (0, 1))
         send.assert_awaited_once()
         self.assertEqual(self.query("""
-            SELECT embedding=%s::vector FROM public.hot_topic WHERE id=ANY(%s) ORDER BY id
+            SELECT e.embedding=%s::vector FROM public.hot_topic t
+            LEFT JOIN public.hot_topic_embedding e ON e.topic_id = t.id
+            WHERE t.id=ANY(%s) ORDER BY t.id
         """, (str(VECTOR), self.ids)), [(True,), (None,), (None,)])
 
     def test_no_default_full_hnsw_and_optional_half_and_pending_plans(self):
@@ -267,11 +285,11 @@ class JobTests(unittest.TestCase):
             cur.execute("SET LOCAL enable_seqscan = off; SET LOCAL enable_sort = off")
             cur.execute("SELECT to_regclass('public.idx_hot_topic_embedding')")
             self.assertIsNone(cur.fetchone()[0])
-            cur.execute("""EXPLAIN (COSTS OFF) SELECT id FROM public.hot_topic
+            cur.execute("""EXPLAIN (COSTS OFF) SELECT topic_id FROM public.hot_topic_embedding
                            ORDER BY embedding::halfvec(1536) <=> %s::halfvec(1536) LIMIT 1""",
                         (str(VECTOR),))
             self.assertIn("using idx_hot_topic_embedding_half_hnsw on",
                           " ".join(row[0] for row in cur.fetchall()))
             cur.execute("""EXPLAIN (COSTS OFF) SELECT id FROM public.hot_topic
-                           WHERE embedding IS NULL ORDER BY id LIMIT 1""")
-            self.assertIn("idx_hot_topic_embedding_pending", " ".join(row[0] for row in cur.fetchall()))
+                           WHERE NOT has_embedding ORDER BY id LIMIT 1""")
+            self.assertIn("idx_hot_topic_has_embedding_pending", " ".join(row[0] for row in cur.fetchall()))

@@ -1,6 +1,6 @@
 """Durable embedding work, enabled only after applying embedding_job.sql.
 
-The queue only stores ownership and provenance. The full vector stays in hot_topic.
+The queue stores ownership and provenance. Full vectors live in public.hot_topic_embedding.
 Each transaction ends before an HTTP request is started.
 """
 import asyncio
@@ -45,20 +45,22 @@ def enqueue(conn, model, version, limit, table=None):
             # still matches byte-for-byte. Never borrow pre-existing untracked vectors.
             cur.execute(f"""
                 WITH candidates AS MATERIALIZED (
-                    SELECT t.id, t.title, {HASH_SQL} AS fingerprint, prior.embedding AS reusable
+                    SELECT t.id, t.title, t.last_seen, {HASH_SQL} AS fingerprint, prior.embedding AS reusable
                     FROM public.hot_topic t
                     -- Look up one fingerprint at a time, without hashing the job history.
                     LEFT JOIN LATERAL (
-                        SELECT j.id, src.embedding
+                        SELECT j.id, src_e.embedding
                         FROM rank_store.embedding_job j
                         LEFT JOIN public.hot_topic src
                           ON j.status = 'succeeded' AND j.topic_id <> t.id
-                         AND src.id = j.topic_id AND src.embedding IS NOT NULL
+                         AND src.id = j.topic_id
                          AND (src.source || ': ' || src.title) = {TEXT_SQL}
+                        LEFT JOIN public.hot_topic_embedding src_e
+                          ON src_e.topic_id = src.id
                         WHERE j.model = %s AND j.version = %s AND j.input_sha256 = {HASH_SQL}
                         LIMIT 1
                     ) prior ON true
-                    WHERE t.embedding IS NULL AND t.id > %s AND t.id <= %s
+                    WHERE NOT t.has_embedding AND t.id > %s AND t.id <= %s
                       AND (%s IS NULL OR t.source = %s)
                       AND (prior.id IS NULL OR prior.embedding IS NOT NULL)
                     ORDER BY t.id LIMIT %s
@@ -71,11 +73,18 @@ def enqueue(conn, model, version, limit, table=None):
                     FROM candidates WHERE reusable IS NULL ORDER BY id
                     ON CONFLICT (model, version, input_sha256) DO NOTHING
                 ), copied AS (
-                    UPDATE public.hot_topic t SET embedding = c.reusable
+                    INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+                    SELECT t.id, c.reusable, ((t.last_seen / 604800) + 1) * 604800
                     FROM candidates c
-                    WHERE t.id = c.id AND t.embedding IS NULL AND c.reusable IS NOT NULL
+                    JOIN public.hot_topic t ON t.id = c.id
+                    WHERE NOT t.has_embedding AND c.reusable IS NOT NULL
                       AND {HASH_SQL} = c.fingerprint
-                    RETURNING t.id
+                    ON CONFLICT (topic_id) DO NOTHING
+                    RETURNING topic_id
+                ), marked AS (
+                    UPDATE public.hot_topic t SET has_embedding = TRUE
+                    FROM copied c
+                    WHERE t.id = c.topic_id AND NOT t.has_embedding
                 )
                 SELECT count(*), max(id), (SELECT count(*) FROM copied) FROM candidates
             """, (model, version, after, end_id, table, table, page, model, version))
@@ -94,7 +103,7 @@ def claim(conn, model, version, cutoff, limit, table=None):
     with conn, conn.cursor() as cur:
         cur.execute(f"""
             SELECT j.id, j.attempts, j.last_error, {TEXT_SQL},
-                   t.embedding IS NULL AND {HASH_SQL} = j.input_sha256 AS needed
+                   NOT t.has_embedding AND {HASH_SQL} = j.input_sha256 AS needed
             FROM rank_store.embedding_job j
             LEFT JOIN public.hot_topic t ON t.id = j.topic_id
             WHERE j.model = %s AND j.version = %s AND (%s IS NULL OR t.source = %s)
@@ -156,12 +165,23 @@ def finish(conn, batch, embeddings, error):
                     WHERE j.status = 'running' AND j.lease_token = v.token::uuid
                       AND j.lease_until > clock_timestamp()
                     FOR UPDATE OF j
-                ), written AS (
-                    UPDATE public.hot_topic t SET embedding = o.emb::vector
+                ), matched AS (
+                    SELECT o.id AS job_id, t.id AS topic_id, o.emb::vector AS emb,
+                           ((t.last_seen / 604800) + 1) * 604800 AS window_ts
                     FROM owned o
-                    WHERE t.id = o.topic_id AND t.embedding IS NULL
-                      AND {HASH_SQL} = o.input_sha256
-                    RETURNING o.id
+                    JOIN public.hot_topic t ON t.id = o.topic_id
+                    WHERE NOT t.has_embedding AND {HASH_SQL} = o.input_sha256
+                ), inserted AS (
+                    INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+                    SELECT topic_id, emb, window_ts FROM matched
+                    ON CONFLICT (topic_id) DO NOTHING
+                    RETURNING topic_id
+                ), marked AS (
+                    UPDATE public.hot_topic t SET has_embedding = TRUE
+                    FROM inserted i
+                    WHERE t.id = i.topic_id AND NOT t.has_embedding
+                ), written AS (
+                    SELECT m.job_id AS id FROM matched m JOIN inserted i ON i.topic_id = m.topic_id
                 )
                 UPDATE rank_store.embedding_job j
                 SET status = CASE WHEN w.id IS NULL THEN 'skipped' ELSE 'succeeded' END,

@@ -118,7 +118,7 @@ async def run_legacy(conn, client, limit, table, batch, concurrency):
         with conn, conn.cursor() as cur:
             cur.execute("""
                 SELECT id, source, title FROM public.hot_topic
-                WHERE embedding IS NULL AND id > %s AND id <= %s
+                WHERE NOT has_embedding AND id > %s AND id <= %s
                   AND (%s IS NULL OR source = %s)
                 ORDER BY id LIMIT %s
             """, (after, end_id, table, table, min(limit, batch * concurrency)))
@@ -136,10 +136,22 @@ async def run_legacy(conn, client, limit, table, batch, concurrency):
                 return 0, len(chunk)
             with conn, conn.cursor() as cur:
                 written = execute_values(cur, """
-                    UPDATE public.hot_topic t SET embedding = v.emb::vector
-                    FROM (VALUES %s) AS v(id, source, title, emb)
-                    WHERE t.id = v.id AND t.embedding IS NULL
-                      AND t.source = v.source AND t.title = v.title
+                    WITH matched AS (
+                        SELECT t.id, v.emb::vector AS emb,
+                               ((t.last_seen / 604800) + 1) * 604800 AS window_ts
+                        FROM public.hot_topic t
+                        JOIN (VALUES %s) AS v(id, source, title, emb) ON t.id = v.id
+                        WHERE NOT t.has_embedding
+                          AND t.source = v.source AND t.title = v.title
+                    ), inserted AS (
+                        INSERT INTO public.hot_topic_embedding (topic_id, embedding, window_ts)
+                        SELECT id, emb, window_ts FROM matched
+                        ON CONFLICT (topic_id) DO NOTHING
+                        RETURNING topic_id
+                    )
+                    UPDATE public.hot_topic t SET has_embedding = TRUE
+                    FROM inserted i
+                    WHERE t.id = i.topic_id AND NOT t.has_embedding
                     RETURNING t.id
                 """, values, page_size=100, fetch=True)
             return len(written), len(chunk) - len(values)

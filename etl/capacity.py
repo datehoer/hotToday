@@ -26,7 +26,7 @@ WITH tracked AS (
                 WHEN c.relname IN ('capture', 'board_history', 'history_cursor',
                                    'url_dict', 'crawl_failure', 'etl_round') THEN 'history'
             END
-            WHEN c.relname IN ('hot_topic', 'hot_topic_detail') THEN 'topics'
+            WHEN c.relname IN ('hot_topic', 'hot_topic_embedding', 'hot_topic_detail') THEN 'topics'
             WHEN c.relname NOT IN ('agent_block_log', 'etl_checkpoint')
                 AND c.relname ~ '^[a-z0-9_]+$'
                 AND (SELECT count(*) FROM pg_attribute a WHERE a.attrelid = c.oid

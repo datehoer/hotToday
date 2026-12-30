@@ -21,19 +21,27 @@ CREATE TABLE IF NOT EXISTS hot_topic (
     title      text NOT NULL,
     url        text,
     hot_value  text,
-    first_seen bigint NOT NULL,
-    last_seen  bigint NOT NULL,
-    seen_count integer DEFAULT 1,
-    embedding  vector(1536),
+    first_seen    bigint NOT NULL,
+    last_seen     bigint NOT NULL,
+    seen_count    integer DEFAULT 1,
+    has_embedding boolean NOT NULL DEFAULT false,
     CONSTRAINT hot_topic_source_title_key UNIQUE (source, title)
 );
 
--- Keep original vectors for exact search. A full HNSW is opt-in only
--- (embedding_full_hnsw.sql). Never remove an existing index on startup.
+-- Keep original vectors in a dedicated write-once table so frequent
+-- last_seen/seen_count updates on hot_topic never rewrite HNSW indexes.
+CREATE TABLE IF NOT EXISTS hot_topic_embedding (
+    topic_id  bigint PRIMARY KEY REFERENCES hot_topic (id) ON DELETE CASCADE,
+    embedding vector(1536) NOT NULL,
+    window_ts bigint NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_hot_topic_last_seen
     ON hot_topic (last_seen DESC);
 CREATE INDEX IF NOT EXISTS idx_hot_topic_url
     ON hot_topic (url) WHERE url IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_hot_topic_has_embedding_pending
+    ON hot_topic (id) WHERE NOT has_embedding;
 
 -- ============================================================================
 -- 2. hot_topic_detail: 标题详情表 (预留, 存正文/摘要及其向量)
@@ -84,7 +92,7 @@ BEGIN
     FOR t IN
         SELECT tablename FROM pg_tables
         WHERE schemaname = 'public'
-          AND tablename NOT IN ('hot_topic', 'hot_topic_detail', 'etl_checkpoint')
+          AND tablename NOT IN ('hot_topic', 'hot_topic_embedding', 'hot_topic_detail', 'etl_checkpoint')
     LOOP
         EXECUTE format('ALTER TABLE %I ADD COLUMN IF NOT EXISTS embedding vector(1536)', t);
         EXECUTE format('CREATE INDEX IF NOT EXISTS idx_%s_embedding ON %I USING hnsw (embedding vector_cosine_ops)', t, t);

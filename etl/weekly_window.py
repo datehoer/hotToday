@@ -42,8 +42,8 @@ def _probe(cur, target):
     """Only run a small cosine lookup after confirming the candidate is the scan path."""
     wi._verify(cur, target.cutoff, target.oid)
     query = """
-        SELECT 1 FROM public.hot_topic
-        WHERE embedding IS NOT NULL AND last_seen >= %s
+        SELECT 1 FROM public.hot_topic_embedding
+        WHERE window_ts >= %s
         ORDER BY embedding::halfvec(1536) <=> array_fill(0.01, ARRAY[1536])::halfvec(1536)
         LIMIT 1
     """

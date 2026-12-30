@@ -113,6 +113,7 @@ def db_snapshot(sink, key):
                     "content.article_version",
                     "content.dataset",
                     "public.hot_topic",
+                    "public.hot_topic_embedding",
                     "rank_store.raw_day",
                     "ops.run",
                 ]

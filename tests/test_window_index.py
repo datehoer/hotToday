@@ -72,15 +72,23 @@ class PostgresTests(unittest.TestCase):
         self.query("""
             CREATE EXTENSION vector;
             CREATE TABLE public.hot_topic (id int PRIMARY KEY, last_seen bigint NOT NULL,
-                                           embedding vector(1536));
-            CREATE INDEX idx_hot_topic_embedding ON public.hot_topic USING hnsw
+                                           has_embedding boolean NOT NULL DEFAULT false);
+            CREATE TABLE public.hot_topic_embedding (
+                topic_id int PRIMARY KEY REFERENCES public.hot_topic(id) ON DELETE CASCADE,
+                embedding vector(1536) NOT NULL,
+                window_ts bigint NOT NULL
+            );
+            CREATE INDEX idx_hot_topic_embedding ON public.hot_topic_embedding USING hnsw
                 (embedding vector_cosine_ops);
-            CREATE INDEX idx_hot_topic_embedding_half_hnsw ON public.hot_topic USING hnsw
+            CREATE INDEX idx_hot_topic_embedding_half_hnsw ON public.hot_topic_embedding USING hnsw
                 ((embedding::halfvec(1536)) halfvec_cosine_ops);
             INSERT INTO public.hot_topic VALUES
-                (1, 1, array_fill(1.0, ARRAY[1536])::vector),
-                (2, extract(epoch FROM now())::bigint, array_fill(0.2, ARRAY[1536])::vector),
-                (3, extract(epoch FROM now())::bigint, NULL);
+                (1, 1, true),
+                (2, extract(epoch FROM now())::bigint, true),
+                (3, extract(epoch FROM now())::bigint, false);
+            INSERT INTO public.hot_topic_embedding VALUES
+                (1, array_fill(1.0, ARRAY[1536])::vector, 604800),
+                (2, array_fill(0.2, ARRAY[1536])::vector, ((extract(epoch FROM now())::bigint / 604800) + 1) * 604800);
         """)
         self.original = self.snapshot()
         self.since = self.query("SELECT floor(extract(epoch FROM now()))::bigint")[0][0] - window.WINDOW
@@ -92,9 +100,9 @@ class PostgresTests(unittest.TestCase):
             return cur.fetchall() if cur.description else []
 
     def snapshot(self):
-        return (self.query("SELECT id, last_seen, embedding::text FROM hot_topic ORDER BY id"),
+        return (self.query("SELECT topic_id, window_ts, embedding::text FROM hot_topic_embedding ORDER BY topic_id"),
                 self.query("""SELECT indexrelid, pg_get_indexdef(indexrelid) FROM pg_index
-                              WHERE indrelid='hot_topic'::regclass
+                              WHERE indrelid='hot_topic_embedding'::regclass
                                 AND indexrelid::regclass::text NOT LIKE 'idx_hot_topic_window_%'
                               ORDER BY indexrelid"""))
 
@@ -166,7 +174,7 @@ class PostgresTests(unittest.TestCase):
             if cutoff == oldest and alias is None:
                 self.query(sql.SQL("""
                     ALTER INDEX {} RENAME TO renamed_old;
-                    CREATE INDEX {} ON public.hot_topic(id)
+                    CREATE INDEX {} ON public.hot_topic_embedding(topic_id)
                 """).format(sql.Identifier(name), sql.Identifier(name)))
             return found
 
@@ -184,9 +192,9 @@ class PostgresTests(unittest.TestCase):
         previous = self.rotate(7)
         name = window._name(self.cutoff)
         self.query(sql.SQL("""
-            CREATE INDEX {} ON public.hot_topic USING hnsw
+            CREATE INDEX {} ON public.hot_topic_embedding USING hnsw
                 ((embedding::halfvec(1536)) halfvec_cosine_ops)
-                WHERE embedding IS NOT NULL AND last_seen >= 1
+                WHERE window_ts >= 1
         """).format(sql.Identifier(name)))
         with self.assertRaisesRegex(ValueError, "unmanaged"):
             self.run_window(apply=True)
@@ -218,7 +226,7 @@ class PostgresTests(unittest.TestCase):
         with self.assertRaises(psycopg2.errors.CheckViolation):
             self.run_window(apply=True, activate=candidate)
         self.assertEqual(self.active(), [(previous,)])
-        self.query("UPDATE hot_topic SET embedding = array_fill(0, ARRAY[1536])::vector WHERE id=2")
+        self.query("UPDATE hot_topic_embedding SET embedding = array_fill(0, ARRAY[1536])::vector WHERE topic_id=2")
         with self.assertRaisesRegex(ValueError, "no cosine-searchable"):
             self.run_window(apply=True, activate=candidate)
         self.assertEqual(self.active(), [(previous,)])
@@ -229,7 +237,7 @@ class PostgresTests(unittest.TestCase):
         # A normal writer can remain open while the concurrent index is
         # registered. Exceeding the build lock timeout leaves it invalid.
         with closing(psycopg2.connect(**self.params)) as writer, writer.cursor() as cur:
-            cur.execute("UPDATE hot_topic SET last_seen = last_seen WHERE id = 2")
+            cur.execute("UPDATE hot_topic_embedding SET window_ts = window_ts WHERE topic_id = 2")
             with self.assertRaises(psycopg2.errors.LockNotAvailable):
                 self.run_window(apply=True)
             writer.rollback()
